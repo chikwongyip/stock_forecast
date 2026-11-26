@@ -24,7 +24,7 @@ docker compose run --rm sf fetch 600519
 # 2. 查看特征矩阵与标签分布
 docker compose run --rm sf features 600519
 
-# 3. 票池 walk-forward 回测 + 训练最终模型 (首次约需数分钟, 会拉取 20 只票池股票数据)
+# 3. 票池 walk-forward 回测 + 训练最终模型 (首次约需数分钟, 会拉取 22 只票池股票数据)
 #    多模型对比: LightGBM / XGBoost / 等权集成 同分割回测 + p_up 相关矩阵, 落盘集成模型+元数据
 docker compose run --rm sf backtest --pool
 
@@ -36,6 +36,7 @@ docker compose run --rm sf regime
 docker compose run --rm sf regime --json
 
 # 6. 端到端预测 (需先完成 3)
+#    预测目标 = 信息时点日(最后收盘日)的下一交易日; 收盘后或开盘前运行
 #    自带 L6 风控: 停牌股输出"不适用", 涨跌停/ST 股"仅供参考"(置信度降级),
 #    输出前过合规闸门(违规阻断并记 data/compliance_log.jsonl)
 docker compose run --rm sf predict 600519
@@ -45,6 +46,7 @@ docker compose run --rm sf predict 600519 --mode simple   # 新手模式(零术�
 
 # 7. 结算预测埋点, 输出实盘准确率(滚动20/60日、置信度/市场状态/分标的分桶、ML线vs融合线)
 #    同时落摘要缓存 data/track_summary.json, 供 predict/Web 报告展示历史准确率
+#    埋点 v5: 按"信息时点日的下一交易日"结算, 当晚预测在下一交易日收盘后才计入
 docker compose run --rm sf track
 
 # 8. Web 界面 v1(只读, 无账户体系): 当日预测(pro/新手模式, 结果可👍/👎反馈) + 历史准确率曲线

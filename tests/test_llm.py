@@ -1,4 +1,4 @@
-"""LLM 线容错测试: 无 key 降级、JSON schema 校验、字段截断.
+"""LLM 线容错测试: 无 key 降级、JSON schema 校验、字段截断、盘后缓存陈旧判定.
 
 全部离线, 不发起任何网络调用.
 """
@@ -70,3 +70,35 @@ def test_llm_available_flag():
     assert llm_available(Settings(deepseek_api_key="sk-x", llm_enabled="")) is True
     assert llm_available(Settings(deepseek_api_key="sk-x", llm_enabled="false")) is False
     assert llm_available(Settings(deepseek_api_key="", llm_enabled="true")) is True
+
+
+def test_stale_after_close(monkeypatch):
+    """盘后运行复用当日缓存: 收盘(15:00)前的打分视为陈旧需刷新; 盘前照用缓存."""
+    from datetime import datetime as real_dt
+
+    from stock_forecast.llm import sentiment as sm
+
+    class FakeDT:
+        fixed = None
+
+        @classmethod
+        def now(cls):
+            return cls.fixed
+
+        @classmethod
+        def fromisoformat(cls, s):
+            return real_dt.fromisoformat(s)
+
+    monkeypatch.setattr(sm, "datetime", FakeDT)
+    FakeDT.fixed = real_dt(2026, 10, 29, 10, 0)
+    # 收盘前: 无 scored_at 的缓存也视为新鲜(早盘打分供开盘前使用是正常场景)
+    assert sm._stale_after_close({}) is False
+
+    FakeDT.fixed = real_dt(2026, 10, 29, 22, 30)
+    # 收盘后: 无 scored_at(旧缓存)或打分于收盘前 -> 陈旧
+    assert sm._stale_after_close({}) is True
+    assert sm._stale_after_close({"scored_at": "2026-10-29T07:49:17"}) is True
+    # 收盘后打分 -> 新鲜
+    assert sm._stale_after_close({"scored_at": "2026-10-29T16:00:00"}) is False
+    # scored_at 非法 -> 按陈旧处理(保守刷新)
+    assert sm._stale_after_close({"scored_at": "not-a-time"}) is True

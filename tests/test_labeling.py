@@ -7,7 +7,12 @@ import numpy as np
 import pandas as pd
 
 from stock_forecast.features import labeling, sources
-from stock_forecast.features.build import EXTRA_KEYS, build_feature_matrix
+from stock_forecast.features.build import (
+    EXTRA_KEYS,
+    FUND_FLOW_COLUMNS,
+    build_feature_matrix,
+    latest_feature_row,
+)
 
 THRESHOLD = 0.005
 N_DAYS = 120
@@ -151,6 +156,44 @@ def test_no_lookahead_in_features():
         assert X1[col].notna().any(), f"{col} 全为 NaN, 合成数据或特征函数失效"
 
 
+def test_latest_feature_row_matches_next_day_X():
+    """预测时点行(latest_feature_row)= 训练矩阵的"次日行".
+
+    predict 用"截至 D 收盘的特征"对 D 的下一交易日作前瞻预测(埋点 v5):
+    该行数值必须与 build_feature_matrix(全量K线)的第 D+1 行完全一致
+    (与训练契约 X[T] 只含 ≤T-1 信息同口径); 且输入辅助帧中 D 之后的
+    "未来行"不得影响该行(防前视契约延伸到预测时点行)。
+    """
+    kline, index, ff, extras = _make_synthetic()
+    X_full, _, _ = build_feature_matrix(kline, index, ff, THRESHOLD, extras=extras)
+
+    k_trunc = kline.iloc[:-1]  # 截掉最后一行: 信息时点 D = 倒数第二行
+    d = pd.Timestamp(kline["date"].iloc[-2])
+    row = latest_feature_row(k_trunc, index, ff, extras=extras)
+    assert len(row) == 1 and row.index[0] == d
+    assert list(row.columns) == list(X_full.columns)
+    # X_full 的最后一行 = f[D](即 X[D+1]); 索引不同(D vs D+1), 数值必须一字不差
+    pd.testing.assert_frame_equal(
+        row.reset_index(drop=True), X_full.iloc[[-1]].reset_index(drop=True)
+    )
+
+    # 篡改各辅助帧中 D 之后的"未来数据", 预测时点行必须一字不变
+    i2 = index.copy()
+    i2.loc[pd.to_datetime(i2["date"]) > d, "close"] *= 1.3
+    f2 = ff.copy()
+    ff_num = ["main_net_pct", "super_net_pct", "big_net_pct"]
+    f2.loc[pd.to_datetime(f2["date"]) > d, ff_num] = 999.0
+    ex2 = {}
+    for key, df in extras.items():
+        d2 = df.copy()
+        mask = pd.to_datetime(d2["date"]) > d
+        num_cols = [c for c in d2.columns if c != "date"]
+        d2.loc[mask, num_cols] = d2.loc[mask, num_cols] * 3.0 + 999.0
+        ex2[key] = d2
+    row2 = latest_feature_row(k_trunc, i2, f2, extras=ex2)
+    pd.testing.assert_frame_equal(row, row2)
+
+
 def test_features_lag_one_day():
     """X[T] 的收益率特征应等于 T-1 日的单日涨跌幅(而非 T 日)."""
     kline, index, ff, _extras = _make_synthetic()
@@ -171,6 +214,31 @@ def test_fund_flow_nan_preserved_in_early_rows():
     # 资金流覆盖第 60.. 行, shift(1) 后 X 第 61.. 行才有值
     assert X["main_net_pct"].iloc[:61].isna().all()
     assert X["main_net_pct"].iloc[61:].notna().all()
+
+
+def test_fund_flow_schema_stable_without_source():
+    """资金流源缺失(None/空帧)时列集合不变(全 NaN), 与 Phase 2 源同一契约.
+
+    2026-11 东财 fflow 端点被 WAF 端点级拦截且无等价备源后暴露: 源为 None 时
+    这 5 列整列消失 -> X schema 随源可用性漂移 -> predict 硬报"特征缺失(缓存过旧?)"
+    而非降级(不变量 5)。本断言锁住"恒输出固定列集合"。
+    """
+    kline, index, ff, _extras = _make_synthetic()
+    X_with, _, opt_with = build_feature_matrix(kline, index, ff, THRESHOLD)
+    X_none, _, opt_none = build_feature_matrix(kline, index, None, THRESHOLD)
+    X_empty, _, opt_empty = build_feature_matrix(kline, index, ff.iloc[:0], THRESHOLD)
+
+    assert list(X_none.columns) == list(X_with.columns)
+    assert list(X_empty.columns) == list(X_with.columns)
+    assert opt_none == opt_with == opt_empty          # 不进 dropna 的口径也不变
+    for col in FUND_FLOW_COLUMNS:
+        assert X_none[col].isna().all() and X_empty[col].isna().all()
+        assert X_with[col].notna().any()
+
+    # 预测时点行同口径: 源缺失也带齐这 5 列, 注册表特征清单才对得上
+    row = latest_feature_row(kline, index, None)
+    assert set(FUND_FLOW_COLUMNS) <= set(row.columns)
+    assert row.iloc[0][list(FUND_FLOW_COLUMNS)].isna().all()
 
 
 # ---------------------------------------------------------------------------

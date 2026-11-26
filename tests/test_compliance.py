@@ -59,6 +59,43 @@ def test_direction_words_not_flagged():
     assert compliance.validate(f, narrative="模型倾向偏涨") == []
 
 
+# ---------- ②b 指令性词汇净化 (2026-11: LLM 转述评级用语阻断修复) ----------
+
+def test_sanitize_text_neutralizes_and_masks():
+    assert compliance.sanitize_text("某券商给予买入评级") == "某券商给予看好评级"
+    assert compliance.sanitize_text("机构给出卖出评级") == "机构给出看淡评级"
+    s = compliance.sanitize_text("该股必涨, 目标价 100 元, 建议买入并重仓, 稳赚不赔")
+    for w in compliance.FORBIDDEN_WORDS:
+        assert w not in s
+    assert "＊" in s                      # 无映射的黑名单词打码
+    assert compliance.sanitize_text(s) == s  # 幂等
+    assert compliance.sanitize_text("") == ""
+    # 替换词自身不得命中黑名单(否则替换后仍被阻断)
+    for good in compliance._SANITIZE_MAP.values():
+        for w in compliance.FORBIDDEN_WORDS:
+            assert w not in good
+
+
+def test_sanitized_llm_text_passes_validate():
+    dirty = ["[2] 某券商维持买入评级", "[5] 高管建议卖出部分股份"]
+    clean = [compliance.sanitize_text(t) for t in dirty]
+    assert compliance.validate(_fused(), narrative=clean[0], extra_texts=clean) == []
+    # 未净化文本仍被拦截: 阻断机制保留为最后保险丝
+    assert any("措辞" in v
+               for v in compliance.validate(_fused(), narrative="", extra_texts=dirty))
+
+
+def test_sentiment_sanitize_fields_covers_cached_result():
+    """旧缓存(修复前落盘的未净化文本)复用时就地净化."""
+    from stock_forecast.llm import sentiment
+    res = {"key_positive": ["[1] 获买入评级"], "key_negative": ["[2] 遭机构卖出"],
+           "reasoning": "多家机构加仓, 建议买入", "policy_score": 2}
+    out = sentiment._sanitize_fields(res)
+    blob = " ".join(out["key_positive"] + out["key_negative"] + [out["reasoning"]])
+    assert not [w for w in compliance.FORBIDDEN_WORDS if w in blob]
+    assert out["policy_score"] == 2  # 数值字段不动
+
+
 # ---------- ③ 置信度与警告一致 ----------
 
 def test_confidence_warning_inconsistency():

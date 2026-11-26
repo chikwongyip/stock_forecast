@@ -1,7 +1,8 @@
 """埋点结算与实盘追踪单测: 全部离线合成数据, 不触网.
 
 覆盖: 埋点读取容错(坏行/旧版本)、真实标签结算、ML/融合双线判定、
-滚动窗口与置信度分桶汇总。
+滚动窗口与置信度分桶汇总、v5 信息时点日语义(次一交易日结算/停牌 pending/
+去重)与 v≤4 兼容。
 """
 
 import json
@@ -130,6 +131,87 @@ def test_settle_records_without_s_ml():
     assert pd.isna(settled["y_pred_ml"].iloc[0])
 
 
+# ---------- v5: 信息时点日语义(目标 = 下一交易日) ----------
+
+def test_next_trade_label_on():
+    k = _kline()
+    # D = 01-07(DATES[1]), 目标 DATES[2]: 100.5/101 - 1 ≈ -0.495% -> 平
+    assert track.next_trade_label_on(k, str(DATES[1].date()), THRESHOLD) == 0
+    # 带交易日历(同一口径): 目标 = 日历中 D 后第一个交易日
+    cal = pd.DatetimeIndex(DATES)
+    assert track.next_trade_label_on(k, str(DATES[1].date()), THRESHOLD, cal) == 0
+    # 目标日行情尚未产生(D = 最后一行) -> None(pending)
+    assert track.next_trade_label_on(k, str(DATES[9].date()), THRESHOLD) is None
+    assert track.next_trade_label_on(k, str(DATES[9].date()), THRESHOLD, cal) is None
+
+
+def test_next_trade_label_suspended_with_calendar():
+    """目标日停牌(个股K线缺该日行): 有日历 -> None(pending), 不错结到复牌日."""
+    cal = pd.DatetimeIndex(DATES)
+    k = _kline(dates=DATES[[0, 1, 3, 4]], closes=[100.0, 101.0, 90.0, 91.0])  # 缺 DATES[2]
+    # D = DATES[1], 日历目标 = DATES[2], 个股该日无行情 -> None
+    assert track.next_trade_label_on(k, str(DATES[1].date()), THRESHOLD, cal) is None
+    # 无日历时退化为"D 后第一根K线"= 复牌日 DATES[3]: 90/101 -> 跌(已知偏差, 降级路径)
+    assert track.next_trade_label_on(k, str(DATES[1].date()), THRESHOLD) == -1
+
+
+def test_settle_records_v5_next_trade():
+    k = _kline()
+    r = _record(str(DATES[0].date()), DIRECTION_UP, 0.3, schema_version=5)
+    # 目标 = DATES[1]: 101/100 = +1% -> 涨 -> 命中; 明细 date 仍为信息时点日
+    settled, pending = track.settle_records(
+        [r], {"600519": k}, THRESHOLD, DIR_THRESHOLD,
+        trading_dates=pd.DatetimeIndex(DATES),
+    )
+    assert pending == 0 and len(settled) == 1
+    assert settled["y_true"].iloc[0] == 1 and settled["hit_fused"].iloc[0] == 1
+    assert settled["date"].iloc[0] == str(DATES[0].date())
+
+
+def test_settle_records_v5_target_unsettled_pending():
+    k = _kline()
+    r = _record(str(DATES[9].date()), DIRECTION_UP, 0.3, schema_version=5)  # 目标日行情未到
+    settled, pending = track.settle_records([r], {"600519": k}, THRESHOLD, DIR_THRESHOLD)
+    assert settled.empty and pending == 1
+
+
+def test_settle_records_v5_not_applicable_pending():
+    """当前停牌股(applicability=不适用)的 v5 记录不结算, 不污染准确率."""
+    k = _kline()
+    r = _record(str(DATES[0].date()), DIRECTION_FLAT, 0.0, schema_version=5,
+                applicability="不适用")
+    settled, pending = track.settle_records([r], {"600519": k}, THRESHOLD, DIR_THRESHOLD)
+    assert settled.empty and pending == 1
+
+
+def test_settle_records_mixed_versions():
+    """v≤4 按当日结算、v5 按次一交易日结算, 同一批记录并存."""
+    k = _kline()
+    r_v4 = _record(str(DATES[1].date()), DIRECTION_UP, 0.3, schema_version=4)
+    r_v5 = _record(str(DATES[2].date()), DIRECTION_FLAT, 0.0, schema_version=5)
+    settled, pending = track.settle_records(
+        [r_v4, r_v5], {"600519": k}, THRESHOLD, DIR_THRESHOLD,
+        trading_dates=pd.DatetimeIndex(DATES),
+    )
+    assert pending == 0 and len(settled) == 2
+    # v4: 当日(DATES[1]) +1% -> 涨; v5: 目标(DATES[3]) 102/100.5 ≈ +1.49% -> 涨
+    assert settled["y_true"].tolist() == [1, 1]
+    assert settled["hit_fused"].tolist() == [1, 0]  # v4 命中; v5 预测平 -> 未中
+
+
+def test_settle_records_dedup_keeps_latest_ts():
+    """同 (symbol, date) 重复预测只计最后一条(目标相同, 重复计分会扭曲准确率)."""
+    k = _kline()
+    r1 = _record(str(DATES[1].date()), DIRECTION_UP, 0.3, schema_version=4,
+                 ts=f"{DATES[1].date()}T17:00:00")
+    r2 = _record(str(DATES[1].date()), DIRECTION_DOWN, -0.3, schema_version=4,
+                 ts=f"{DATES[1].date()}T22:00:00")
+    settled, pending = track.settle_records([r1, r2], {"600519": k}, THRESHOLD, DIR_THRESHOLD)
+    assert pending == 0 and len(settled) == 1
+    # 保留 22:00 那条: 预测跌, 真实涨 -> 未中
+    assert settled["y_pred_fused"].iloc[0] == -1 and settled["hit_fused"].iloc[0] == 0
+
+
 # ---------- summarize ----------
 
 def _settled_df(n: int = 5) -> pd.DataFrame:
@@ -184,8 +266,9 @@ def test_summarize_direction_accuracy_excludes_flat():
 # ---------- Phase 3: 市场状态分桶(埋点 v2 起) ----------
 
 def test_schema_version_current():
-    # v4 = + trading_status/applicability(Phase 5); 读取端对 v0~v4 全兼容
-    assert track.SCHEMA_VERSION == 4
+    # v5 = date 语义为"信息时点日"(目标 = 下一交易日, 按次一交易日结算);
+    # 读取端对 v0~v4 全兼容(旧记录仍按当日结算)
+    assert track.SCHEMA_VERSION == 5
 
 
 def test_settle_carries_regime_field():

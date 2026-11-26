@@ -2,7 +2,8 @@
 
 覆盖: 合成牛/熊/震荡/高波动覆盖的确定性判定、暖机期与降级路径、
 防前视契约(篡改 T 日及之后指数数据, <T 行状态一字不变)、
-预测口径对齐(regime_for_prediction 取 T-1 行)、回测分桶报表。
+预测口径对齐(regime_for_prediction 取最后已收盘行 = 目标日的 T-1)、
+回测分桶报表。
 """
 
 import numpy as np
@@ -115,25 +116,33 @@ def test_classify_no_lookahead():
 
 
 def test_prediction_uses_previous_close():
-    """末日暴跌只进入最后一行状态; 预测口径取 T-1 行, 必须不受影响.
+    """预测口径状态 = 指数**最后已收盘行** = 目标日("下一交易日")的 T-1.
 
-    这是 regime 与 X[T](统一 shift(1))信息时点对齐的核心断言: 若预测直接用
-    T 行状态, 当日收盘信息会经融合调整泄露进对 y[T] 的预测。
+    predict 在信息时点日 D 收盘后对 D+1 作前瞻预测(埋点 v5), D 即目标日的
+    T-1, 所以 regime_for_prediction 必须取最后一行 —— 与 latest_feature_row
+    ("截至 D 收盘的特征")严格同口径。目标日行情在运行时必然不在输入中,
+    无从泄露; 若误取更旧的行(如倒数第二行), 状态会滞后特征口径一天。
     """
     rng = np.random.default_rng(5)
     closes = 3000 * np.exp(np.cumsum(rng.normal(0.001, 0.008, 300)))
     idx = _index(closes)
-    r_orig = rg.classify_regimes(idx, S)
+    r = rg.classify_regimes(idx, S)
 
-    crash = np.concatenate([closes, [closes[-1] * 0.7]])
-    pred = rg.regime_for_prediction(_index(crash), S)
+    pred = rg.regime_for_prediction(idx, S)
     assert pred["available"] is True
-    # 预测暴跌日走势所用状态 = 暴跌前一日(T-1)收盘状态, 与原序列末行一致
-    assert pred["regime"] == r_orig["regime"].iloc[-1]
-    assert pred["as_of"] == str(r_orig.index[-1].date())
-    # 而暴跌确实进入了"截至最新收盘"的状态(两口径不同, 证明对齐生效)
-    r_ext = rg.classify_regimes(_index(crash), S)
-    assert r_ext["close"].iloc[-1] < r_orig["close"].iloc[-1]
+    # 与"截至 D 收盘"的特征同口径: 取最后一行状态, as_of = 最后行日期
+    assert pred["regime"] == r["regime"].iloc[-1]
+    assert pred["as_of"] == str(r.index[-1].date())
+
+    # 末日暴跌行到达后(= 下一次预测的信息时点), 口径随行推进 —— 任何时刻
+    # 都只用已收盘数据, 且状态永远不超前于特征信息时点
+    crash = np.concatenate([closes, [closes[-1] * 0.7]])
+    idx2 = _index(crash)
+    pred2 = rg.regime_for_prediction(idx2, S)
+    assert pred2["as_of"] == str(pd.DatetimeIndex(idx2["date"])[-1].date())
+    # 暴跌确实改变了状态口径(证明取的是最后一行而非更早行)
+    r2 = rg.classify_regimes(idx2, S)
+    assert r2["close"].iloc[-1] < r["close"].iloc[-1]
 
 
 def test_shifted_regimes_alignment():

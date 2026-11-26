@@ -28,6 +28,11 @@ from stock_forecast.model import metrics, registry, train
 
 console = Console()
 
+# 质量下限警告线: 回测方向准确率低于该值时打印"模型可能无效"(仅警告不阻断、
+# 不改任何判定阈值)。与 metrics.LEAK_WARNING_THRESHOLD(>70% 防虚高)对称:
+# 一个防泄露虚高, 一个防训练饥饿虚低(2026-10 单票池实测 34.8% 曾无声落盘)。
+QUALITY_FLOOR_WARNING = 0.45
+
 
 def build_pool_dataset(pool: list[str], refresh: bool = False) -> tuple[pd.DataFrame, pd.Series]:
     """汇总票池各股样本; 单只失败不阻塞整体."""
@@ -399,6 +404,15 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         console.print("[red]全部模型最终训练失败, 未落盘任何模型.[/red]")
         return 1
     predictor = registry.EnsembleModel(members) if len(members) > 1 else members[0]
+    fm = final_metrics(predictor, results)
+    if fm and fm.get("direction_accuracy") is not None \
+            and fm["direction_accuracy"] < QUALITY_FLOOR_WARNING:
+        console.print(
+            f"[red bold]⚠ 回测方向准确率 {fm['direction_accuracy']:.1%} 低于 "
+            f"{QUALITY_FLOOR_WARNING:.0%}(随机基线约 50%), 模型可能无有效信号 —— "
+            "常见原因: 票池过小/样本饥饿。已照常落盘, 但建议恢复完整票池后重跑 "
+            "backtest --pool 再用于预测.[/red bold]"
+        )
     persist_final(predictor, Xn, results)
     console.print(
         f"[green]最终模型已保存: 成员={predictor.name}, "

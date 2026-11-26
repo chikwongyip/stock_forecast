@@ -7,10 +7,12 @@
 - 暖机期(MA 慢线尚无值) -> 未知(融合层视为不可用, 不做状态调整)
 
 时间语义(与 build.py 防前视契约一致): classify_regimes 第 T 行 = 截至 T 日
-收盘(含)的信息, 本模块不做时间平移。**对"预测第 T 日走势"的场景必须取 T-1 行**
-(regime_for_prediction / shifted_regimes 已内置该对齐)—— 与 X[T] 只含 ≤T-1
-数据的口径一致; 若直接用 T 行, 状态会携带当日收盘信息, 经融合调整泄露进对
-y[T] 的预测(track 结算出的方向准确率将失真)。
+收盘(含)的信息, 本模块不做时间平移。**对"预测第 T 日走势"的场景必须取 T-1 行**,
+两个消费口径:
+- 回测/评估(X[T] → y[T] 逐行配对): 用 shifted_regimes 按日期映射 T-1 行状态;
+- predict(目标 = 信息时点日 D 的下一交易日): D 即 T-1, 所以
+  regime_for_prediction 取指数**最后已收盘行**; 若误用"目标日行"状态, 当日
+  收盘信息会经融合调整泄露进方向判定(track 结算出的方向准确率将失真)。
 
 本模块不产出模型特征列(X schema 不变, 旧模型兼容, 无需重训)。消费方:
 fusion.combine(震荡收紧方向阈值 / 熊市下调偏涨置信)、output.render(报告展示)、
@@ -118,7 +120,12 @@ def _f(v) -> float | None:
 
 
 def regime_for_prediction(index: pd.DataFrame | None, settings=None) -> dict:
-    """predict 场景的状态判定: 取倒数第 2 行(T-1 收盘), 与特征 shift(1) 同口径.
+    """predict 场景的状态判定: 取指数**最后一个已收盘行** D 的状态.
+
+    predict 在 D 收盘后 / D+1 开盘前运行, 预测目标 = D 的下一交易日 T,
+    信息时点 = D 收盘 —— D 正是 T-1, 所以"用 T-1 行状态"的防泄露不变量
+    体现为取最后一行(与 latest_feature_row 的"截至 D 收盘"严格同口径)。
+    目标日 T 的行情在运行时必然不存在, 无从泄露。
 
     返回 dict(全部原生类型, 可直接 json 序列化 / 写入埋点):
     regime/available/reason/as_of/close/ma_fast/ma_slow/vol20/vol_quantile。
@@ -135,13 +142,13 @@ def regime_for_prediction(index: pd.DataFrame | None, settings=None) -> dict:
     if index is None or len(index) < 2 or "close" not in index.columns:
         return _unavailable("指数数据不可用, 市场状态未识别(不做状态调整)")
     r = classify_regimes(index, settings)
-    row = r.iloc[-2]
+    row = r.iloc[-1]
     if row["regime"] == REGIME_UNKNOWN:
         return _unavailable(_describe(row, settings))
     return {
         "regime": row["regime"], "available": True,
         "reason": _describe(row, settings),
-        "as_of": str(r.index[-2].date()),
+        "as_of": str(r.index[-1].date()),
         "close": _f(row["close"]), "ma_fast": _f(row["ma_fast"]),
         "ma_slow": _f(row["ma_slow"]), "vol20": _f(row["vol20"]),
         "vol_quantile": _f(row["vol_quantile"]),
@@ -173,7 +180,7 @@ def cmd_regime(args: argparse.Namespace) -> int:
             "ma_slow": _f(cur["ma_slow"]), "vol20": _f(cur["vol20"]),
             "vol_quantile": _f(cur["vol_quantile"]),
         },
-        # 预测口径 = T-1 行(与特征信息时点对齐), predict 报告展示的就是它
+        # 预测口径 = 最后已收盘行(= 目标日"下一交易日"的 T-1), predict 报告展示的就是它
         "for_prediction": regime_for_prediction(index, settings),
         "last60_distribution": {str(k): int(v) for k, v in dist.items()},
         "last10_sequence": " → ".join(r["regime"].tail(10)),
@@ -192,7 +199,7 @@ def cmd_regime(args: argparse.Namespace) -> int:
               f"[{color} bold]{c['regime']}[/{color} bold] @ {c['as_of']}")
     t.add_row("判定依据", c["reason"])
     pred_state = pred["regime"] if pred["available"] else "未识别"
-    t.add_row("预测口径状态(T-1 对齐)",
+    t.add_row("预测口径状态(用于下一交易日)",
               f"{pred_state} @ {pred['as_of'] or '-'} — {pred['reason']}")
     t.add_row("近60交易日分布",
               " | ".join(f"{k} {v}天" for k, v in payload["last60_distribution"].items()))
@@ -200,7 +207,7 @@ def cmd_regime(args: argparse.Namespace) -> int:
     console.print(t)
     console.print(
         "[dim]规则: 收盘>MA20>MA60 且波动率分位<85% -> 牛市; 收盘<MA20<MA60 -> 熊市; "
-        "其余 -> 震荡(参数 regime_* 可调)。predict 报告采用 T-1 口径状态: "
-        "震荡市收紧方向阈值, 熊市下调偏涨置信。[/dim]"
+        "其余 -> 震荡(参数 regime_* 可调)。predict 对下一交易日的预测采用最新收盘"
+        "(= 目标日 T-1)口径状态: 震荡市收紧方向阈值, 熊市下调偏涨置信。[/dim]"
     )
     return 0

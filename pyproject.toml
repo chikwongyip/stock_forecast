@@ -5,6 +5,7 @@ description = "A股当日走势预测系统: 多源数据融合 + ML模型 + LLM
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "akshare>=1.18,<1.19",
+    "baostock>=0.8.8",  # Phase 8 日内线主源(30分钟K线, ~6.8年历史); 代码内延迟 import
     "pandas>=2.2",
     "numpy>=1.26",
     "pyarrow>=15",

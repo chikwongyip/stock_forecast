@@ -6,6 +6,9 @@
 - 标签 y[T] = 第 T 日 close-to-close 方向;
 - 因此 (X[T], y[T]) 表示"盘前用 T-1 数据预测 T 日走势", 严格无前视.
 
+预测时点: predict 用 latest_feature_row(未 shift 的最后一行 = 截至 D 收盘),
+对"D 的下一交易日"作前瞻预测; 训练/回测仍用 build_feature_matrix(X[T], y[T])。
+
 注意: 交易时段内运行时 akshare 日K会含当日未收盘行, MVP 假定在
 收盘后或次日开盘前运行; 若盘中运行, 最后一行特征含义会有偏差.
 """
@@ -55,20 +58,26 @@ def _fund_flow_features(ff: pd.DataFrame) -> pd.DataFrame:
     return f
 
 
-def build_feature_matrix(
+# 资金流特征的固定列集合: 与 sources.py 的 Phase 2 源同契约 —— **源不可用时也必须
+# 保留为全 NaN 列**(不变量 5), 否则 X schema 随源可用性漂移, 注册表特征清单对不上,
+# predict 会硬报"特征缺失(缓存过旧?)"而不是降级。2026-11 东财 fflow 端点被 WAF
+# 端点级拦截(且无等价备源)后暴露: 缓存一过期, 全票池 predict 直接失败。
+FUND_FLOW_COLUMNS: tuple[str, ...] = (
+    "main_net_pct", "super_net_pct", "big_net_pct",
+    "main_net_pct_sum3", "main_net_pct_sum5",
+)
+
+
+def _aligned_features(
     kline: pd.DataFrame,
     index: pd.DataFrame,
     fund_flow: pd.DataFrame | None,
-    threshold: float,
     extras: dict[str, pd.DataFrame | None] | None = None,
-) -> tuple[pd.DataFrame, pd.Series, list[str]]:
-    """纯函数: 输入原始帧, 输出 (X, y, optional_cols), 按 kline 的 date 索引对齐.
+) -> tuple[pd.DataFrame, list[str]]:
+    """多表按 kline 日期对齐 -> 原始特征帧 f(第 T 行 = 截至 T 日收盘, 未 shift).
 
-    X 所有列已 shift(1); optional_cols 为资金流 + Phase 2 扩展源列(历史覆盖期短
-    或允许缺失, NaN 保留给 LightGBM 原生处理); 其余列暖机期 NaN 由调用方 dropna.
-
-    extras: EXTRA_KEYS 中各扩展源帧(可为 None), 特征函数见 features/sources.py,
-    全部输出恒定列集合(源缺失 -> 全 NaN 列), 保证跨股票 schema 稳定。
+    shift 只在 build_feature_matrix(训练)中做一次; 预测时点行(latest_feature_row)
+    直接消费未 shift 的最后一行, 两者共享本函数保证列集合与口径完全一致。
     """
     kline = kline.reset_index(drop=True)
     f = indicators.compute_all(kline)
@@ -83,15 +92,19 @@ def build_feature_matrix(
     f = pd.concat([f, idx_aligned], axis=1)
 
     optional_cols: list[str] = []
+    ff_aligned = pd.DataFrame(index=kline.index)
     if fund_flow is not None and not fund_flow.empty:
         ff = _fund_flow_features(fund_flow.reset_index(drop=True))
-        ff_aligned = pd.DataFrame(index=kline.index)
         ff_dates = pd.to_datetime(fund_flow["date"]).reset_index(drop=True)
         for col in ff.columns:
             s = ff[col].set_axis(ff_dates)
             ff_aligned[col] = s.reindex(pd.to_datetime(kline["date"])).values
-        f = pd.concat([f, ff_aligned], axis=1)
-        optional_cols = list(ff.columns)
+    # 源不可用/空帧: 补齐固定列集合(全 NaN), 保证 X schema 与模型特征清单稳定
+    for col in FUND_FLOW_COLUMNS:
+        if col not in ff_aligned.columns:
+            ff_aligned[col] = float("nan")
+    f = pd.concat([f, ff_aligned], axis=1)
+    optional_cols = list(ff_aligned.columns)
 
     # Phase 2 扩展源: 全部进 optional_cols(不进 dropna, NaN 由 LightGBM 处理)。
     # sources.py 保证"第 T 行 = 截至 T 日收盘可得信息", 时间平移仍只由下方 shift 完成。
@@ -113,6 +126,27 @@ def build_feature_matrix(
         f = pd.concat([f, ef], axis=1)
         optional_cols += list(ef.columns)
 
+    return f, optional_cols
+
+
+def build_feature_matrix(
+    kline: pd.DataFrame,
+    index: pd.DataFrame,
+    fund_flow: pd.DataFrame | None,
+    threshold: float,
+    extras: dict[str, pd.DataFrame | None] | None = None,
+) -> tuple[pd.DataFrame, pd.Series, list[str]]:
+    """纯函数: 输入原始帧, 输出 (X, y, optional_cols), 按 kline 的 date 索引对齐.
+
+    X 所有列已 shift(1); optional_cols 为资金流 + Phase 2 扩展源列(历史覆盖期短
+    或允许缺失, NaN 保留给 LightGBM 原生处理); 其余列暖机期 NaN 由调用方 dropna.
+
+    extras: EXTRA_KEYS 中各扩展源帧(可为 None), 特征函数见 features/sources.py,
+    全部输出恒定列集合(源缺失 -> 全 NaN 列), 保证跨股票 schema 稳定。
+    """
+    kline = kline.reset_index(drop=True)
+    f, optional_cols = _aligned_features(kline, index, fund_flow, extras)
+
     # 核心防前视: 全部特征统一后移一天
     X = f.shift(1)
 
@@ -120,6 +154,26 @@ def build_feature_matrix(
     X.index = pd.to_datetime(kline["date"]).values
     y.index = X.index
     return X, y, optional_cols
+
+
+def latest_feature_row(
+    kline: pd.DataFrame,
+    index: pd.DataFrame,
+    fund_flow: pd.DataFrame | None,
+    extras: dict[str, pd.DataFrame | None] | None = None,
+) -> pd.DataFrame:
+    """预测时点特征行: 截至 K线最后一行 D 收盘(未 shift), 单行帧, index=[D].
+
+    等价于 build_feature_matrix 中 X 的第 D+1 行(训练契约 X[T] 只含 ≤T-1 收盘
+    信息 => X[D+1] = 截至 D 收盘的信息)。predict 在 D 收盘后 / D+1 开盘前运行时
+    用该行对"下一交易日"作**前瞻**预测; 仍严格满足防前视契约 —— 只用 ≤D 收盘
+    的数据, 不触碰目标日及之后。D 即埋点记录的"信息时点日"(date 字段)。
+    """
+    kline = kline.reset_index(drop=True)
+    f, _ = _aligned_features(kline, index, fund_flow, extras)
+    row = f.iloc[[-1]].copy()
+    row.index = pd.DatetimeIndex(pd.to_datetime(kline["date"]).iloc[[-1]])
+    return row
 
 
 def make_dataset(symbol: str, refresh: bool = False) -> tuple[pd.DataFrame, pd.Series]:

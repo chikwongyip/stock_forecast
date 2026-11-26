@@ -3,6 +3,9 @@
 读取 data/predictions.csvl, 用结算后的日K计算每条预测的真实方向,
 输出滚动准确率、置信度分桶命中率、市场状态分桶(埋点 v2 起)、ML 线 vs 融合线对比。
 
+结算口径(v5 起): 记录 date = 信息时点日 D, 预测目标 = D 的下一交易日,
+按目标日行情结算; v≤4 旧记录 date = 目标日, 仍按当日结算(全兼容)。
+
 设计: 纯函数(settle_records/summarize)与 IO(cmd_track)分离, 离线可单测;
 结算行情拉取失败按缺数据降级跳过, 不 crash。
 """
@@ -27,8 +30,11 @@ from stock_forecast.model import metrics
 # 埋点 schema 版本: v0 = 无该字段的旧记录, v1 = 含 schema_version,
 # v2 = + regime/regime_as_of(预测信息时点 T-1 的市场状态, Phase 3),
 # v3 = + model/disagreement(集成成员名与分歧度, Phase 4),
-# v4 = + trading_status/applicability(交易状态与适用性, Phase 5; 读取端全兼容)
-SCHEMA_VERSION = 4
+# v4 = + trading_status/applicability(交易状态与适用性, Phase 5; 读取端全兼容),
+# v5 = date 语义修正为**信息时点日 D**(旧版实际 = 已收盘的最后K线日, 收盘后运行
+#      等于"预测"当日已实现涨跌): 预测目标 = D 的下一交易日, 结算按 D 之后第一
+#      交易日行情; v≤4 旧记录仍按当日结算, 读取端全兼容(2026-10-29 口径修正)
+SCHEMA_VERSION = 5
 
 DIRECTION_TO_LABEL = {DIRECTION_UP: 1, DIRECTION_FLAT: 0, DIRECTION_DOWN: -1}
 
@@ -69,6 +75,36 @@ def actual_label_on(kline: pd.DataFrame, date: str, threshold: float) -> int | N
     return labeling.pct_to_label(pct, threshold)
 
 
+def next_trade_label_on(
+    kline: pd.DataFrame,
+    date: str,
+    threshold: float,
+    trading_dates=None,
+) -> int | None:
+    """v5 结算: 记录 date = 信息时点日 D, 目标日 = D 的下一交易日.
+
+    trading_dates(指数日期序列, 交易日日历)可用时精确定位下一交易日再取该股
+    当日标签 —— 停牌无该日行情 -> None(pending), 不会错结到复牌日的多日收益;
+    日历缺失时退化为"D 之后第一根K线行"(仅停牌跨行场景有偏差)。
+    目标日行情尚未产生 -> None(pending)。
+    """
+    d = pd.Timestamp(date)
+    if trading_dates is not None and len(trading_dates) > 0:
+        td = pd.DatetimeIndex(trading_dates)
+        after = td[td > d]
+        if len(after) == 0:
+            return None
+        return actual_label_on(kline, str(after[0].date()), threshold)
+    mask = (pd.to_datetime(kline["date"]) > d).values
+    if not mask.any():
+        return None
+    pos = int(mask.argmax())
+    if pos == 0:
+        return None  # 理论不可达(D 之后有行则前收必存在), 防御性保留
+    pct = float(kline["close"].iloc[pos]) / float(kline["close"].iloc[pos - 1]) - 1
+    return labeling.pct_to_label(pct, threshold)
+
+
 def ml_direction(s_ml: float, direction_threshold: float) -> str:
     """ML 线单独的方向判定(与融合层同一阈值口径), 用于两线对比."""
     if s_ml > direction_threshold:
@@ -83,21 +119,44 @@ def settle_records(
     kline_by_symbol: dict[str, pd.DataFrame | None],
     label_threshold: float,
     direction_threshold: float,
+    trading_dates=None,
 ) -> tuple[pd.DataFrame, int]:
     """埋点记录 -> (已结算明细 DataFrame, 未结算条数).
 
     明细列: ts/date/symbol/confidence/llm_available/y_true/y_pred_fused/
     y_pred_ml/hit_fused/hit_ml, 按 (date, ts) 升序。
-    K线缺失、预测日尚未有行情、direction 字段非法的行计入未结算。
+
+    结算口径按 schema_version 分支: v≤4 记录 date = 目标日, 按当日涨跌结算;
+    v≥5 记录 date = 信息时点日 D, 目标日 = D 的下一交易日(next_trade_label_on,
+    trading_dates 为指数交易日历, 缺省退化为"D 后第一根K线行")。
+    同 (symbol, date) 多条记录只保留 ts 最新一条(同一信息时点的重复预测
+    目标相同, 重复计分会扭曲准确率)。K线缺失、目标日行情未到、direction
+    非法、v5 停牌"不适用"的行计入未结算。
     """
+    # 去重: 同 (symbol, date) 保留 ts 最新(ISO 时间字符串可直接字典序比较)
+    latest: dict[tuple[str, str], dict] = {}
+    for r in records:
+        k = (str(r.get("symbol")), str(r.get("date")))
+        old = latest.get(k)
+        if old is None or str(r.get("ts", "")) >= str(old.get("ts", "")):
+            latest[k] = r
+
     rows: list[dict] = []
     pending = 0
-    for r in records:
+    for r in latest.values():
         kline = kline_by_symbol.get(r["symbol"])
         if kline is None or len(kline) == 0:
             pending += 1
             continue
-        y_true = actual_label_on(kline, str(r["date"]), label_threshold)
+        if int(r.get("schema_version") or 0) >= 5:
+            if str(r.get("applicability") or "适用") == "不适用":
+                pending += 1  # 停牌股目标日无行情, 天然不结算(不污染准确率)
+                continue
+            y_true = next_trade_label_on(
+                kline, str(r["date"]), label_threshold, trading_dates
+            )
+        else:
+            y_true = actual_label_on(kline, str(r["date"]), label_threshold)
         y_fused = DIRECTION_TO_LABEL.get(r.get("direction"))
         if y_true is None or y_fused is None:
             pending += 1
@@ -322,8 +381,19 @@ def cmd_track(args: argparse.Namespace) -> int:
             console.print(f"[yellow]{sym} 结算K线获取失败, 跳过: {e}[/yellow]")
             kline_by_symbol[sym] = None
 
+    # v5 结算需交易日历精确定位"下一交易日"(停牌股不会错结到复牌日);
+    # 指数获取失败时退化为"D 后第一根K线行", 不阻塞
+    trading_dates = None
+    try:
+        index_df = collector.fetch_index(refresh=args.refresh)
+        if index_df is not None and len(index_df) > 0:
+            trading_dates = pd.DatetimeIndex(pd.to_datetime(index_df["date"]))
+    except Exception as e:  # noqa: BLE001 - 日历缺失仅影响停牌结算精度, 降级继续
+        console.print(f"[yellow]指数交易日历获取失败, v5 结算退化为'后第一根K线': {e}[/yellow]")
+
     settled, pending = settle_records(
-        records, kline_by_symbol, settings.label_threshold, settings.direction_threshold
+        records, kline_by_symbol, settings.label_threshold, settings.direction_threshold,
+        trading_dates=trading_dates,
     )
     summary = summarize(settled)
     # Phase 6 / 6.1: 摘要缓存落盘(含生成时间), predict/Web 直接读取展示,

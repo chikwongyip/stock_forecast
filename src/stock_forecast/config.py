@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     # 标签定义: 涨跌幅绝对值超过该阈值才计入涨/跌, 否则记"平"
     label_threshold: float = 0.005
 
+    # 日内路径(Phase 8): 30分钟 slot 标签阈值。8.2 全票池 6.8 年标定
+    # (287786 个 slot 收益): 0.0015 -> "平"占比 29.9%, 落在 25%~35% 目标带
+    # (0.001 -> 21.1%, 0.002 -> 38.4%), 见 docs/experiments.md Phase 8.2
+    path_label_threshold: float = 0.0015
+
     # 融合权重: 技术面 ML 线 vs LLM 舆情线
     ml_weight: float = 0.7
     llm_weight: float = 0.3
@@ -76,6 +81,15 @@ class Settings(BaseSettings):
     # L7 输出(Phase 6 / 6.1): 预测分布区间的情景条件幅度回看窗口(交易日)
     scenario_lookback: int = 120
 
+    # L7 输出(Phase 8 转向方案 b): 日内节奏参考的历史统计回看窗口(交易日)
+    rhythm_lookback: int = 250
+
+    # L7 输出(通知推送): 飞书自定义机器人 webhook, `predict --notify` 推卡片到群。
+    # 留空 = 功能关闭(静默跳过); 推送失败只打印提示, 不影响预测结果与退出码
+    feishu_webhook_url: str = ""
+    feishu_webhook_secret: str = ""   # 机器人开启"签名校验"时必填(否则留空)
+    feishu_timeout: float = 10.0      # webhook 请求超时(秒)
+
     # L8 运维(Phase 7 / 7.1): 特征漂移 PSI 监控
     drift_window: int = 20          # 近端特征分布对比窗口(交易日)
     drift_bins: int = 10            # PSI 分箱数(训练期分位数分箱)
@@ -92,9 +106,33 @@ class Settings(BaseSettings):
     train_ratio: float = 0.6
     test_window: int = 20
 
-    # 默认票池: 跨行业代表股, 用于训练横截面通用模型
+    # 默认票池: 跨行业代表股, 用于训练横截面通用模型。
+    # 注意: 缩减票池后重跑 backtest --pool 会得到训练饥饿的无效模型
+    # (2026-10 实测单票训练方向准确率 34.8%, 低于随机), 调试单票请用
+    # `backtest 600519` 单票视图或 predict 直接指定代码, 不要改这里。
     stock_pool: list[str] = [
-        "600183"
+        "600519",  # 贵州茅台
+        "000858",  # 五粮液
+        "601318",  # 中国平安
+        "600036",  # 招商银行
+        "000001",  # 平安银行
+        "600030",  # 中信证券
+        "300750",  # 宁德时代
+        "002594",  # 比亚迪
+        "600900",  # 长江电力
+        "601890",  # 万华化学
+        "000333",  # 美的集团
+        "600276",  # 恒瑞医药
+        "601888",  # 中国中免
+        "002415",  # 海康威视
+        "600887",  # 伊利股份
+        "601088",  # 中国神华
+        "000002",  # 万科A
+        "600028",  # 中国石化
+        "601633",  # 长城汽车
+        "300059",  # 东方财富
+        "600183",  # 生益科技
+        "688235",  # 百济神州(科创板创新药)
     ]
 
 

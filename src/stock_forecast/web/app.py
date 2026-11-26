@@ -1,7 +1,8 @@
 """Streamlit Web 界面 v1 (Phase 6 / 6.3 预测 + 6.4 历史浏览). 只读, 无账户体系.
 
 运行: `docker compose up web` → http://localhost:8501
-- 当日预测: 输入代码 → `pipeline.predict_once`(与 CLI 完全同一编排)→ 渲染报告;
+- 预测: 输入代码 → `pipeline.predict_once`(与 CLI 完全同一编排, 目标 = 信息时点日的
+  下一交易日)→ 渲染报告;
   Web 展示数据源 = result["report"], 即 CLI --json 输出的**同一个 dict**
   (6.3 验收"Web 与 CLI --json 一致性"由构造保证, 结构断言见 test_web_consistency)。
 - 历史浏览: 读 data/predictions.csvl → track 结算 → 准确率曲线 + 分标的汇总。
@@ -51,8 +52,17 @@ def settle_all(records: list[dict], settings=None) -> tuple[pd.DataFrame, dict, 
             kline_by_symbol[sym] = collector.fetch_kline(sym)
         except Exception:  # noqa: BLE001 - 结算行情失败降级跳过
             kline_by_symbol[sym] = None
+    # v5 结算的交易日历(指数日期列); 获取失败时 settle_records 退化为"D 后第一根K线"
+    trading_dates = None
+    try:
+        index_df = collector.fetch_index()
+        if index_df is not None and len(index_df) > 0:
+            trading_dates = pd.DatetimeIndex(pd.to_datetime(index_df["date"]))
+    except Exception:  # noqa: BLE001 - 日历缺失仅影响停牌结算精度, 降级继续
+        pass
     settled, pending = track.settle_records(
-        records, kline_by_symbol, settings.label_threshold, settings.direction_threshold
+        records, kline_by_symbol, settings.label_threshold, settings.direction_threshold,
+        trading_dates=trading_dates,
     )
     return settled, track.summarize(settled), pending
 
@@ -102,6 +112,25 @@ def _render_pro(result: dict) -> None:
             st.dataframe(pd.DataFrame(scenarios["scenarios"]).rename(columns={
                 "name": "情景", "prob": "概率", "typical_move": "典型幅度"}), hide_index=True)
             st.caption(scenarios["note"])
+
+    rhythm = report.get("rhythm")
+    if rhythm:
+        with st.expander(f"日内节奏参考(历史统计, 近 {rhythm['lookback_days']} 个交易日)"):
+            st.dataframe(pd.DataFrame(rhythm["slots"]).rename(columns={
+                "slot": "slot", "time": "时段", "n_days": "样本天数",
+                "abs_p25": "|波幅|P25", "abs_p50": "|波幅|P50", "abs_p75": "|波幅|P75",
+                "up_share": "涨占比", "flat_share": "平占比", "down_share": "跌占比",
+            }), hide_index=True)
+            prof = rhythm.get("profiles") or {}
+            for key, label in (("up_day", "历史涨日"), ("flat_day", "历史平日"),
+                               ("down_day", "历史跌日")):
+                p = prof.get(key)
+                if p:
+                    st.markdown(
+                        f"**{label}平均节奏({p['n_days']}天)**: "
+                        + " → ".join(f"{v:+.2%}" for v in p["avg_path"])
+                    )
+            st.caption(rhythm["note"])
 
     ts = report.get("track_summary")
     if ts:
@@ -181,7 +210,7 @@ def _predict_tab() -> None:
             st.markdown(f"- ✗ {v}")
         st.caption("违规已记录至 data/compliance_log.jsonl")
         return
-    st.subheader(f"{result['symbol']}  {result['date']}")
+    st.subheader(f"{result['symbol']}  数据截至 {result['date']} 收盘 · 预测目标: 下一交易日")
     if mode == "simple":
         _render_simple(result["simple"])
     else:
@@ -224,7 +253,7 @@ def main() -> None:
     st.set_page_config(page_title="A股日频走势预测", page_icon="📈", layout="wide")
     st.title("A股日频走势预测系统 (MVP)")
     st.caption(DISCLAIMER)
-    tab_predict, tab_history = st.tabs(["当日预测", "历史浏览"])
+    tab_predict, tab_history = st.tabs(["下一交易日预测", "历史浏览"])
     with tab_predict:
         _predict_tab()
     with tab_history:

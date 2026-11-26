@@ -24,6 +24,13 @@ RETRY_BACKOFF_CAP = 20.0  # 单次退避上限(秒)
 #    故障呈间歇性)。akshare 函数体硬编码这些参数无法注入, 故在传输层重写 ut。
 # 2) 通用卫生: akshare 内部 requests.get 不带 headers(默认 python-requests UA),
 #    统一伪装浏览器 UA, 降低命中其他通用 WAF 规则的概率。
+# 3) **2026-11-10 升级为端点级拦截**: push2his 的 `/api/qt/stock/kline/get` 与
+#    `/api/qt/stock/fflow/daykline/get` 一律 0.1s 掐断 —— 带不带 ut、范围长短、
+#    个股/指数/板块全部同样失败, 而 www.eastmoney.com(200)与 push2his 根路径(404)
+#    可达 → 非 IP 惩罚、非指纹组合, **换 token 已无效**(规则 1 的重写保留, 以防
+#    回退到指纹级拦截)。push2 域的 stock/get、ulist.np/get 仍正常。
+#    对策: K线主源失败自动降级腾讯备源(下方"备源"段), 资金流无等价备源只能降级 None;
+#    并按端点熔断, 避免为确定性失败付满 5 次指数退避(daily.sh 22 票 × 多源)。
 # requests 每次 get 都新建 Session, 两个补丁对 akshare 全部接口全局生效。
 _BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -35,6 +42,63 @@ _BLOCKED_UTS = {
     "b2884a393a59ad64002292a3e90d46a5",
 }
 _WORKING_UT = "fa5fd1943c7b386f172d6893dbfba10b"  # 旧版 token(实测放行, 服务端仍认可)
+
+# --- K线备源: 腾讯行情(2026-11-10 实测口径对齐, 见 docs/experiments.md) -------
+# 与东财缓存重叠 243 个交易日逐行对比: 600519 close 相对差 max 3e-6、000858 max
+# 3.8e-5(均为两位小数分位舍入), **volume 比值恒 1.0000**(同为"手", 无需归一,
+# 与分钟线新浪备源"volume 单位损坏"的情况不同), 上证指数 close 相对差 max 2e-6。
+# 深度上限: 个股 qfq 传 count>=900 反而只回 641 行, 上限取 800(~3.3 年);
+# 指数可取 2000 行(~8 年)。故长历史(klineL, days=2555)在备源下会被截断, 由调用侧披露。
+_TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+_TENCENT_MAX_BARS = 800
+_TENCENT_INDEX_MAX_BARS = 2000
+
+# 端点熔断(进程内): 东财某端点被 WAF 掐断属确定性失败, 首次命中后本进程不再重试
+# 该端点(K线直接走备源, 资金流/板块直接降级 None), 省下每源 ~30s 的指数退避。
+# clist = 板块名→代码映射(akshare 走 push2 的数字子域如 17.push2.eastmoney.com),
+# 2026-11-12 实测: 换 ut / 精简 fields / 改 fs 分隔符 / 改 pz 单改任一项均无效,
+# 且放行状态随边缘节点漂移(同一组参数 10 分钟内先 OK 后 FAIL) → 无可重写方案, 只能快速失败。
+_DOWN_ENDPOINTS = {"kline": False, "fflow": False, "clist": False}
+_BACKUP_HITS: list[str] = []  # 走过备源的披露信息(collector 打印, 取用后清空)
+
+
+def _eastmoney_endpoint(url: object) -> str | None:
+    """请求 URL 对应的可熔断端点名(非东财 K线/资金流/板块映射端点返回 None).
+
+    注意子域形态: K线/资金流在 `push2his.eastmoney.com`, 板块映射在 `push2.eastmoney.com`
+    及其数字子域(`17.push2`/`82.push2`…); "push2his.eastmoney.com" 不含子串
+    "push2.eastmoney.com", 故两者不会互相误判。
+    """
+    u = str(url)
+    if "push2his.eastmoney.com" in u:
+        if "fflow" in u:
+            return "fflow"
+        if "/kline/get" in u:
+            return "kline"
+        return None
+    if "push2.eastmoney.com" in u and "/api/qt/clist/get" in u:
+        return "clist"
+    return None
+
+
+def _kline_endpoint_down() -> bool:
+    return _DOWN_ENDPOINTS["kline"]
+
+
+def _fflow_endpoint_down() -> bool:
+    return _DOWN_ENDPOINTS["fflow"]
+
+
+def _board_endpoint_down() -> bool:
+    """板块行情链路: 映射(clist)与K线(kline)任一端点被拦即视为不可用(两者都无备源)."""
+    return _DOWN_ENDPOINTS["clist"] or _DOWN_ENDPOINTS["kline"]
+
+
+def take_backup_hits() -> list[str]:
+    """取出并清空"本次进程内走过备源"的披露信息(数据层不做终端 IO, 由 collector 打印)."""
+    out = list(_BACKUP_HITS)
+    _BACKUP_HITS.clear()
+    return out
 
 
 def _browser_user_agent(name: str = "python-requests") -> str:
@@ -69,7 +133,15 @@ def _request_with_waf_rewrite(self, method, url, *args, **kwargs):
             changed = True
         if changed:
             kwargs["params"] = new
-    return _orig_session_request(self, method, url, *args, **kwargs)
+    try:
+        return _orig_session_request(self, method, url, *args, **kwargs)
+    except requests.exceptions.ConnectionError as e:
+        # WAF 掐断(RemoteDisconnected)是确定性的, 记下端点让本进程后续直接降级;
+        # DNS/超时等其他连接异常可能是暂态, 不熔断。
+        endpoint = _eastmoney_endpoint(url)
+        if endpoint is not None and ("RemoteDisconnected" in repr(e) or "ConnectionReset" in repr(e)):
+            _DOWN_ENDPOINTS[endpoint] = True
+        raise
 
 
 requests.Session.request = _request_with_waf_rewrite
@@ -79,22 +151,31 @@ class AkshareError(RuntimeError):
     """akshare 调用最终失败."""
 
 
-def _retry(func, *args, **kwargs) -> pd.DataFrame:
+def _retry(func, *args, abort=None, **kwargs) -> pd.DataFrame:
+    """重试包装. abort: 可调用谓词, 为真则立即放弃剩余重试(端点已确认被拦, 确定性失败).
+
+    退避策略: 东财 WAF 惩罚(2026-10 实测)按边缘节点异步解除, 故障呈间歇性,
+    3 次 2s/4s 快速重试常全部落在同一惩罚窗口/节点 → 更长指数退避 + 抖动,
+    把重试摊到不同时间窗以提高穿透率。
+    """
     last_err: Exception | None = None
+    name = getattr(func, "__name__", "akshare 调用")
     for attempt in range(RETRIES):
+        if abort is not None and abort():
+            raise AkshareError(
+                f"{name}: 东财端点已被 WAF 掐断, 跳过剩余重试"
+            ) from last_err
         try:
             df = func(*args, **kwargs)
             if df is None:
-                raise AkshareError(f"{func.__name__} 返回 None")
+                raise AkshareError(f"{name} 返回 None")
             return df
         except AkshareError:
             raise
         except Exception as e:  # noqa: BLE001 - akshare 异常类型杂, 统一捕获
             last_err = e
-            if attempt < RETRIES - 1:
-                # 东财 WAF 惩罚(2026-10 实测)按边缘节点异步解除, 故障呈间歇性:
-                # 3 次 2s/4s 快速重试常全部落在同一惩罚窗口/节点。
-                # 更长指数退避 + 抖动, 把重试摊到不同时间窗以提高穿透率。
+            # 本次失败已确认端点被拦 -> 连退避等待都省掉, 下一轮循环立即放弃
+            if attempt < RETRIES - 1 and not (abort is not None and abort()):
                 delay = min(RETRY_BACKOFF * (2**attempt), RETRY_BACKOFF_CAP)
                 time.sleep(delay * (0.5 + random.random()))
     raise AkshareError(f"akshare 调用失败 (重试{RETRIES}次): {last_err}") from last_err
@@ -116,23 +197,96 @@ def market_of(symbol: str) -> str:
     return "sh" if symbol.startswith("6") else "sz"
 
 
+def _tencent_kline(prefixed: str, count: int, qfq: bool) -> pd.DataFrame:
+    """腾讯日K原始拉取 → 主源同构 schema(date/open/close/high/low/volume/pct_change).
+
+    prefixed 形如 sh600519 / sz000858 / sh000001(上证指数)。腾讯返回值全为字符串,
+    统一 to_numeric; 行内可能夹带非 list 元素(元信息), 一并过滤。
+    备源不提供 amount/turnover —— 特征层不依赖这两列(仅 risk.status 用可选的
+    pct_change), 故不补空列, 与 get_kline "有什么列给什么列"的容错口径一致。
+    """
+    param = f"{prefixed},day,,,{int(count)},{'qfq' if qfq else ''}"
+
+    def _do() -> pd.DataFrame:
+        r = requests.get(_TENCENT_KLINE_URL, params={"param": param},
+                         headers={"User-Agent": _BROWSER_UA}, timeout=20)
+        r.raise_for_status()
+        node = ((r.json() or {}).get("data") or {}).get(prefixed) or {}
+        rows = [x for x in (node.get("qfqday") or node.get("day") or [])
+                if isinstance(x, (list, tuple)) and len(x) >= 6]
+        if not rows:
+            raise AkshareError(f"腾讯K线返回空 (param={param})")
+        df = pd.DataFrame([list(x)[:6] for x in rows],
+                          columns=["date", "open", "close", "high", "low", "volume"])
+        df["date"] = pd.to_datetime(df["date"])
+        for c in ("open", "close", "high", "low", "volume"):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        return df.dropna(subset=["open", "close", "high", "low", "volume"])
+
+    df = _retry(_do).sort_values("date").reset_index(drop=True)
+    # 东财口径 pct_change(百分比数值, 2 位小数)由 close 自算: 实测与东财原列最大差
+    # 0.005 个百分点(= 东财自身舍入精度), 首行无前收为 NaN(下游只读最后一行)
+    df["pct_change"] = ((df["close"] / df["close"].shift(1) - 1) * 100).round(2)
+    return df
+
+
+def _tencent_backup(prefixed: str, start: str, days: int, qfq: bool,
+                    label: str, reason: Exception | None = None,
+                    missing: tuple[str, ...] = ("amount", "turnover")) -> pd.DataFrame:
+    """备源统一入口: 拉取 + 按主源同窗口裁剪 + 记录披露信息.
+
+    裁剪到 start 是为了与主源(按 beg/end 日期范围)口径一致 —— 否则备源按"根数"
+    返回会比主源多出更早的行, 让回测窗口悄悄变长。missing = 主源有而备源没有的列。
+    """
+    limit = _TENCENT_MAX_BARS if qfq else _TENCENT_INDEX_MAX_BARS
+    count = max(20, min(int(days), limit))
+    df = _tencent_kline(prefixed, count, qfq)
+    df = df[df["date"] >= pd.to_datetime(start)].reset_index(drop=True)
+    if df.empty:
+        raise AkshareError(f"{label}: 主源与腾讯备源均无数据")
+
+    note = (f"{label} 已降级腾讯备源(东财端点被 WAF 拦截): {len(df)} 行 "
+            f"{df['date'].min().date()}~{df['date'].max().date()}, "
+            f"缺 {'/'.join(missing)} 列")
+    want = int(days) * 5 // 7  # 自然日 → 交易日粗估, 用于识别备源深度截断
+    if len(df) < want * 0.9:
+        note += f"; 深度截断(备源上限 {limit} 根, 期望约 {want} 行)"
+    if reason is not None:
+        note += f"; 主源错误: {str(reason)[:120]}"
+    _BACKUP_HITS.append(note)
+    return df
+
+
 def get_kline(symbol: str, days: int = 365) -> pd.DataFrame:
-    """日K线(前复权), 英文列: date/open/close/high/low/volume/amount/pct_change/turnover."""
+    """日K线(前复权), 英文列: date/open/close/high/low/volume/amount/pct_change/turnover.
+
+    主源东财(akshare); push2his K线端点被 WAF 掐断时自动降级腾讯备源(口径实测
+    对齐, 见文件头"备源"段), 备源缺 amount/turnover 且个股深度上限 ~800 根。
+    """
     end = datetime.now().strftime("%Y%m%d")
     start = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
-    df = _retry(
-        ak.stock_zh_a_hist,
-        symbol=symbol, period="daily",
-        start_date=start, end_date=end, adjust="qfq",
-    )
-    df = _col_map(df, {
-        "日期": "date", "开盘": "open", "收盘": "close", "最高": "high",
-        "最低": "low", "成交量": "volume", "成交额": "amount",
-        "涨跌幅": "pct_change", "换手率": "turnover",
-    })
-    keep = ["date", "open", "close", "high", "low", "volume", "amount",
-            "pct_change", "turnover"]
-    return df[[c for c in keep if c in df.columns]]
+    if not _kline_endpoint_down():
+        try:
+            df = _retry(
+                ak.stock_zh_a_hist,
+                symbol=symbol, period="daily",
+                start_date=start, end_date=end, adjust="qfq",
+                abort=_kline_endpoint_down,
+            )
+        except AkshareError as e:
+            return _tencent_backup(f"{market_of(symbol)}{symbol}", start, days,
+                                   qfq=True, label=f"K线 {symbol}", reason=e)
+        df = _col_map(df, {
+            "日期": "date", "开盘": "open", "收盘": "close", "最高": "high",
+            "最低": "low", "成交量": "volume", "成交额": "amount",
+            "涨跌幅": "pct_change", "换手率": "turnover",
+        })
+        keep = ["date", "open", "close", "high", "low", "volume", "amount",
+                "pct_change", "turnover"]
+        return df[[c for c in keep if c in df.columns]]
+    # 本进程已确认东财K线端点被拦: 直接走备源, 不再付一次失败请求
+    return _tencent_backup(f"{market_of(symbol)}{symbol}", start, days,
+                           qfq=True, label=f"K线 {symbol}")
 
 
 def _kline_request_direct(secid: str, beg: str, end: str, fqt: str = "1") -> list[str]:
@@ -160,19 +314,26 @@ def _kline_request_direct(secid: str, beg: str, end: str, fqt: str = "1") -> lis
             raise AkshareError(f"东财K线接口返回空数据 (secid={secid})")
         return klines
 
-    return _retry(_do)
+    return _retry(_do, abort=_kline_endpoint_down)
 
 
 def get_index_kline(symbol: str = "000001", days: int = 365) -> pd.DataFrame:
     """指数日K线, 默认上证指数. 列同 get_kline(无 turnover).
 
-    直连东财实现(不再经 ak.index_zh_a_hist, 见 _kline_request_direct 注释)。
+    直连东财实现(不再经 ak.index_zh_a_hist, 见 _kline_request_direct 注释);
+    端点被 WAF 掐断时降级腾讯备源(指数不复权, 深度可取 2000 行 ≈ 8 年,
+    满足 fetch_index 的 730 天与 fetch_index_long 的 2555 天窗口)。
     secid 市场位: 399 开头(深证系指数)为 0, 其余(上证系)为 1。
     """
     end = datetime.now().strftime("%Y%m%d")
     start = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
     market = "0" if symbol.startswith("399") else "1"
-    klines = _kline_request_direct(f"{market}.{symbol}", start, end, fqt="0")
+    try:
+        klines = _kline_request_direct(f"{market}.{symbol}", start, end, fqt="0")
+    except AkshareError as e:
+        prefix = "sz" if symbol.startswith("399") else "sh"
+        return _tencent_backup(f"{prefix}{symbol}", start, days, qfq=False,
+                               label=f"指数 {symbol}", reason=e, missing=("amount",))
     # fields2 f51..f61 -> date,open,close,high,low,volume,amount,振幅,涨跌幅,涨跌额,换手率
     df = pd.DataFrame(
         [k.split(",") for k in klines],
@@ -188,8 +349,14 @@ def get_index_kline(symbol: str = "000001", days: int = 365) -> pd.DataFrame:
 
 
 def get_fund_flow(symbol: str) -> pd.DataFrame:
-    """个股资金流向(收盘后数据). 关键列: main_net / main_net_pct."""
-    df = _retry(ak.stock_individual_fund_flow, stock=symbol, market=market_of(symbol))
+    """个股资金流向(收盘后数据). 关键列: main_net / main_net_pct.
+
+    ⚠ 无备源: 腾讯/新浪不提供"主力净流入"口径数据。东财 fflow 端点被拦时
+    直接失败, 由 collector 降级为 None(该组特征全 NaN, LightGBM 原生处理,
+    pipeline 会在 notices 里披露"ML 线对该维度不可见")。
+    """
+    df = _retry(ak.stock_individual_fund_flow, stock=symbol, market=market_of(symbol),
+                abort=_fflow_endpoint_down)
     df = _col_map(df, {
         "日期": "date", "收盘价": "close", "涨跌幅": "pct_change",
         "主力净流入-净额": "main_net", "主力净流入-净占比": "main_net_pct",
@@ -272,12 +439,25 @@ def get_stock_name(symbol: str) -> str | None:
 
 
 def get_industry_hist(industry: str, days: int = 365) -> pd.DataFrame:
-    """行业板块日K线(东财). 列同 get_index_kline 口径."""
+    """行业板块日K线(东财). 列同 get_index_kline 口径.
+
+    板块K线走 push2his 的 kline/get, 其前置的"板块名→代码"映射走 push2 的
+    clist/get —— 2026-11-12 实测两个端点都会被掐断, 且映射端点的放行状态随边缘
+    节点漂移(同参数 10 分钟内先 OK 后 FAIL), 换 ut/精简 fields/改 pz 单改任一项
+    均无效 → **无可重写方案、也无备源**(腾讯无板块行情), 故按端点熔断快速失败,
+    由 collector 降级 None(板块动量组特征全 NaN, pipeline notices 会披露该盲区)。
+    """
     end = datetime.now().strftime("%Y%m%d")
     start = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+    # 已确认被拦时连第一次请求都不发: akshare 该函数内部还会自行重试 3 次(~6s),
+    # 提前短路才能把成本压到 0。8:00 定时任务的典型路径正是如此 —— K线缓存过期
+    # → get_kline 先触网被拦 → kline 熔断置位 → 本函数直接跳过。
+    if _board_endpoint_down():
+        raise AkshareError("get_industry_hist: 东财板块端点已被 WAF 掐断, 跳过请求")
     df = _retry(
         ak.stock_board_industry_hist_em,
         symbol=industry, period="日k", start_date=start, end_date=end,
+        abort=_board_endpoint_down,
     )
     df = _map_cols(df, {
         "日期": "date", "开盘": "open", "收盘": "close", "最高": "high",

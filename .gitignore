@@ -1,7 +1,10 @@
 .env
 .venv
-data/
-datas/
+# 必须带前导斜杠锚定仓库根: 裸 `data/` 会匹配任意层级同名目录,
+# 把源码包 src/stock_forecast/data/ 下的新文件一并忽略(2026-11 实际踩坑:
+# intraday_client.py 对 git 不可见, git add . 静默跳过 -> 克隆即缺模块)
+/data/
+/datas/
 __pycache__/
 *.pyc
 *.egg-info/

@@ -56,9 +56,14 @@ def plain_warnings(warnings: list[str]) -> list[str]:
 
 
 def build_simple_payload(fused: dict, symbol: str = "", date: str = "") -> dict:
-    """融合输出 → 新手模式精简载荷(方向+置信度+一句话理由+风险提示)."""
+    """融合输出 → 新手模式精简载荷(方向+置信度+一句话理由+风险提示).
+
+    date = 信息时点日(数据截至该日收盘); 研判针对**下一交易日**(埋点 v5 口径)。
+    """
     p = fused.get("probs", {})
+    asof = f"(数据已更新到 {date} 收盘)" if date else ""
     reason = (
+        f"以下是对下一个交易日的判断{asof}: "
         f"综合判断为【{fused.get('direction', '-')}】, 把握程度【{fused.get('confidence', '-')}】。"
         f"统计上看: 上涨可能约 {p.get('p_up', 0):.0%}, 走平约 {p.get('p_flat', 0):.0%}, "
         f"下跌约 {p.get('p_down', 0):.0%}。"

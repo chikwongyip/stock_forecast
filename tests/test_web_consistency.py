@@ -57,7 +57,8 @@ def test_cli_json_and_web_same_source():
 def test_report_contains_phase6_fields():
     report = _fake_result()["report"]
     for key in ("direction", "confidence", "applicability", "trading_status",
-                "regime", "scenarios", "track_summary", "disclaimer", "warnings"):
+                "regime", "scenarios", "track_summary", "disclaimer", "warnings",
+                "rhythm"):  # rhythm: Phase 8 转向方案 b(未传参时恒为 None, 键必须存在)
         assert key in report
     assert report["applicability"] == "仅供参考"   # 涨停降级已进报告
     assert report["scenarios"]["q75_scenario"] == "乐观"

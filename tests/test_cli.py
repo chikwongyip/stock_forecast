@@ -37,6 +37,8 @@ def test_settings_defaults():
     from stock_forecast.config import get_settings
 
     s = get_settings()
-    assert len(s.stock_pool) == 20
+    # 22 = 20 只跨行业代表股 + 600183/688235(2026-10 调试票转正);
+    # 票池不可过小: 单票训练会得到低于随机基线的无效模型(backtest 有质量警告)
+    assert len(s.stock_pool) == 22
     assert s.ml_weight + s.llm_weight == 1.0
     assert 0 < s.label_threshold < 0.05

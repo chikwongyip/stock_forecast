@@ -24,11 +24,15 @@ _APPLIC_COLOR = {"适用": "green", "仅供参考": "yellow", "不适用": "red"
 
 def build_report_dict(symbol: str, date: str, fused: dict, sentiment: dict, narrative: str,
                       regime_info: dict | None = None, scenarios: dict | None = None,
-                      track_summary: dict | None = None) -> dict:
-    """报告的唯一数据源(CLI --json 与 Web 共用同一 dict, 一致性由构造保证, 6.3 验收)."""
+                      track_summary: dict | None = None, rhythm: dict | None = None) -> dict:
+    """报告的唯一数据源(CLI --json 与 Web 共用同一 dict, 一致性由构造保证, 6.3 验收).
+
+    date = 信息时点日 D(数据截至 D 收盘); 预测目标 = D 的下一交易日(埋点 v5 口径)。
+    """
     return {
         "symbol": symbol,
         "date": date,
+        "target": "下一交易日",
         "direction": fused["direction"],
         "confidence": fused["confidence"],
         "probs": fused["probs"],
@@ -44,6 +48,8 @@ def build_report_dict(symbol: str, date: str, fused: dict, sentiment: dict, narr
             "industry": sentiment.get("industry_score", 0),
             "sentiment": sentiment.get("sentiment_score", 0),
             "confidence": sentiment.get("confidence", 0.0),
+            # 舆情打分时点(新闻新鲜度审计; 盘后运行自动刷新早盘缓存)
+            "scored_at": sentiment.get("scored_at"),
         },
         "key_positive": sentiment.get("key_positive", []) if fused["llm_available"] else [],
         "key_negative": sentiment.get("key_negative", []) if fused["llm_available"] else [],
@@ -51,6 +57,8 @@ def build_report_dict(symbol: str, date: str, fused: dict, sentiment: dict, narr
         "narrative": narrative,
         # 预测分布区间(Phase 6 / 6.1): 三点混合分位数 + 情景表; 数据不足为 null
         "scenarios": scenarios,
+        # 日内节奏参考(Phase 8 转向方案 b): 分 slot 历史统计, 纯描述非预测; 缺数据为 null
+        "rhythm": rhythm,
         # 历史实盘准确率(Phase 6 / 6.1, 来自 track 摘要缓存); 无缓存为 null
         "track_summary": track_summary,
         "disclaimer": fused["disclaimer"],
@@ -59,23 +67,23 @@ def build_report_dict(symbol: str, date: str, fused: dict, sentiment: dict, narr
 
 def build_json_report(symbol: str, date: str, fused: dict, sentiment: dict, narrative: str,
                       regime_info: dict | None = None, scenarios: dict | None = None,
-                      track_summary: dict | None = None) -> str:
+                      track_summary: dict | None = None, rhythm: dict | None = None) -> str:
     report = build_report_dict(symbol, date, fused, sentiment, narrative,
                                regime_info=regime_info, scenarios=scenarios,
-                               track_summary=track_summary)
+                               track_summary=track_summary, rhythm=rhythm)
     return json.dumps(report, ensure_ascii=False, indent=2)
 
 
 def render_report(symbol: str, date: str, fused: dict, sentiment: dict, narrative: str,
                   regime_info: dict | None = None, scenarios: dict | None = None,
-                  track_summary: dict | None = None) -> None:
+                  track_summary: dict | None = None, rhythm: dict | None = None) -> None:
     color = _DIR_COLOR.get(fused["direction"], "white")
     header = (
-        f"[bold]{symbol}[/bold]  {date}  "
+        f"[bold]{symbol}[/bold]  数据截至 {date} 收盘 · 预测目标: 下一交易日\n"
         f"预测方向: [{color} bold]{fused['direction']}[/{color} bold]  "
         f"置信度: [bold]{fused['confidence']}[/bold]"
     )
-    console.print(Panel(header, title="当日走势预测", border_style=color))
+    console.print(Panel(header, title="下一交易日走势预测", border_style=color))
 
     # 适用性横幅(5.1): 停牌 -> 不适用(红); 涨跌停/ST/近期停牌 -> 仅供参考(黄)
     applicability = fused.get("applicability", "适用")
@@ -116,6 +124,28 @@ def render_report(symbol: str, date: str, fused: dict, sentiment: dict, narrativ
         console.print(f"  {lines[0]}")
         console.print(f"  [dim]{lines[1]} — {lines[2]}[/dim]")
 
+    # 日内节奏参考(Phase 8 转向方案 b): 历史统计非预测; 数据不足时隐藏
+    if rhythm:
+        rt = Table(title=f"日内节奏参考 (历史统计 · 近 {rhythm['lookback_days']} 个交易日)")
+        rt.add_column("时段")
+        rt.add_column("典型波幅 P25~P75 (中位)")
+        rt.add_column("历史 涨/平/跌 占比")
+        for s in rhythm["slots"]:
+            rt.add_row(
+                f"{s['slot']}  {s['time']}",
+                f"{s['abs_p25']:.2%} ~ {s['abs_p75']:.2%} ({s['abs_p50']:.2%})",
+                f"{s['up_share']:.0%} / {s['flat_share']:.0%} / {s['down_share']:.0%}",
+            )
+        console.print(rt)
+        prof = rhythm.get("profiles") or {}
+        for key, label in (("up_day", "历史涨日"), ("flat_day", "历史平日"),
+                           ("down_day", "历史跌日")):
+            p = prof.get(key)
+            if p:
+                path_txt = " → ".join(f"{v:+.1%}" for v in p["avg_path"])
+                console.print(f"  [dim]{label}平均节奏({p['n_days']}天): {path_txt}[/dim]")
+        console.print(f"  [dim]{rhythm['note']}[/dim]")
+
     if fused["llm_available"]:
         if sentiment.get("key_positive"):
             console.print("[green]有利因素:[/green]")
@@ -125,6 +155,8 @@ def render_report(symbol: str, date: str, fused: dict, sentiment: dict, narrativ
             console.print("[red]不利因素:[/red]")
             for x in sentiment["key_negative"]:
                 console.print(f"  - {x}")
+        if sentiment.get("scored_at"):
+            console.print(f"[dim]舆情打分时点: {sentiment['scored_at']}[/dim]")
     else:
         console.print(f"[dim]舆情面不可用: {sentiment.get('reasoning', '')}[/dim]")
 
@@ -162,11 +194,11 @@ def render_report_simple(payload: dict) -> None:
     """新手模式终端输出(6.2): 方向+置信度+一句话理由+风险提示, 零术语."""
     color = _DIR_COLOR.get(payload.get("direction"), "white")
     header = (
-        f"[bold]{payload['symbol']}[/bold]  {payload['date']}  "
+        f"[bold]{payload['symbol']}[/bold]  数据截至 {payload['date']} 收盘 · 预测目标: 下一交易日\n"
         f"研判: [{color} bold]{payload['direction']}[/{color} bold]  "
         f"把握程度: [bold]{payload['confidence']}[/bold]"
     )
-    console.print(Panel(header, title="当日走势预测(新手模式)", border_style=color))
+    console.print(Panel(header, title="下一交易日走势预测(新手模式)", border_style=color))
     if payload.get("applicability", "适用") != "适用":
         ac = _APPLIC_COLOR.get(payload["applicability"], "yellow")
         console.print(

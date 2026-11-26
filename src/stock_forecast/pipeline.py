@@ -17,6 +17,30 @@ from __future__ import annotations
 
 import json
 
+# 扩展源特征组(前缀匹配), 用于"源缺失披露": 某组特征在预测信息时点全 NaN
+# 时提示用户 ML 线对该维度不可见(资金流组不披露: T+1 覆盖波动属常态)。
+_FEATURE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("板块动量", ("sec_", "excess_")),
+    ("北向资金", ("north_",)),
+    ("融资融券", ("margin_",)),
+    ("龙虎榜", ("lhb_",)),
+    ("股东增减持", ("holder_",)),
+    ("解禁", ("unlock_",)),
+    ("外盘", ("us_", "vix_")),
+    ("宏观", ("macro_",)),
+)
+
+
+def _blind_feature_groups(X_latest, feats: list[str]) -> list[str]:
+    """信息时点行上全 NaN 的扩展源特征组名(ML 线盲区)."""
+    row = X_latest.iloc[0]
+    out: list[str] = []
+    for name, prefixes in _FEATURE_GROUPS:
+        group = [c for c in feats if c.startswith(prefixes)]
+        if group and bool(row.reindex(group).isna().all()):
+            out.append(name)
+    return out
+
 
 def predict_once(
     symbol: str,
@@ -37,6 +61,7 @@ def predict_once(
     from stock_forecast.model import registry
     from stock_forecast.monitor import track as track_mod
     from stock_forecast.output import render
+    from stock_forecast.output import rhythm as rhythm_mod
     from stock_forecast.output import scenarios as scen
     from stock_forecast.output import simple as simple_mod
     from stock_forecast.risk import compliance
@@ -60,15 +85,19 @@ def predict_once(
     if kline is None or kline.empty:
         return {"ok": False, "notices": notices, "error": f"{symbol} K线数据不可用"}
 
-    X, _y, _optional = fb.build_feature_matrix(
-        kline, data["index"], data["fund_flow"], settings.label_threshold,
-        extras=fb.make_extras(data),
+    # 预测时点行 = 截至 K线最后行 D 收盘的特征(未 shift), 预测目标 = D 的下一交易日。
+    # 旧版取 shift 后 X 的最后一行(= 截至 D-1 收盘), 收盘后运行等于"预测"D 日
+    # 已实现的涨跌, 与用户"预测明天"的预期错位一天 —— 2026-10-29 修正(埋点 v5)。
+    X_latest = fb.latest_feature_row(
+        kline, data["index"], data["fund_flow"], extras=fb.make_extras(data),
     )
-    X_latest = X.iloc[[-1]]
     feats = predictor.feature_names()
     missing = [c for c in feats if c not in X_latest.columns]
     if missing:
         return {"ok": False, "notices": notices, "error": f"特征缺失(缓存过旧?): {missing[:5]} ..."}
+    blind = _blind_feature_groups(X_latest, feats)
+    if blind:
+        notices.append("扩展源特征缺失(该组全 NaN, ML 线对其不可见): " + "、".join(blind))
     probs = predictor.predict_proba(X_latest[feats]).iloc[0].to_dict()
     # 集成分歧度(4.5): 成员概率 TV 距离; 单模型运行时为 None(融合层不降档)
     disagreement = None
@@ -81,7 +110,7 @@ def predict_once(
         else analyze_sentiment(symbol)
     )
 
-    # 市场状态(L4): T-1 收盘口径, 与 X[T] 特征信息时点严格对齐
+    # 市场状态(L4): 指数最后已收盘行 D = 目标日的 T-1, 与特征信息时点严格对齐
     regime_info = regime.regime_for_prediction(data.get("index"), settings)
     # 交易状态(L6 / 5.1): 停牌/涨跌停/ST; 简称缺失时 ST 检查自动跳过
     stock_name = collector.fetch_stock_name(symbol)
@@ -109,7 +138,9 @@ def predict_once(
     else:
         top_names = []
 
-    date_str = str(X.index[-1].date())
+    # date = 信息时点日 D(数据截至 D 收盘); 预测目标 = D 的下一交易日,
+    # track(v5)按"D 之后第一根K线行"结算
+    date_str = str(X_latest.index[-1].date())
     narrative = rpt.build_narrative(
         fused["direction"], fused["confidence"],
         rpt.ml_narrative(probs["p_up"], probs["p_flat"], probs["p_down"], top_names),
@@ -123,12 +154,23 @@ def predict_once(
     )
     track_summary = track_mod.summary_view(symbol)
 
+    # 日内节奏参考(Phase 8 转向方案 b): 分 slot 历史统计, 纯描述非预测;
+    # 分钟缓存缺失/样本不足 -> None, 展示端自动隐藏
+    rhythm = rhythm_mod.rhythm_stats(
+        data.get("kline30m"), as_of=date_str,
+        path_threshold=settings.path_label_threshold,
+        day_threshold=settings.label_threshold,
+        lookback=settings.rhythm_lookback,
+    )
+
     # 合规校验(L6 / 5.2): render 之前的最后闸门
     llm_texts: list[str] = []
     if fused["llm_available"]:
         llm_texts = list(sentiment.get("key_positive", [])) + list(sentiment.get("key_negative", []))
         if sentiment.get("reasoning"):
             llm_texts.append(str(sentiment["reasoning"]))
+    if rhythm:
+        llm_texts.append(rhythm["note"])  # 节奏段口径说明同受措辞黑名单扫描
     violations = compliance.validate(fused, narrative=narrative, extra_texts=llm_texts)
     if violations:
         compliance.log_violations(symbol, date_str, violations)
@@ -142,6 +184,7 @@ def predict_once(
     report = render.build_report_dict(
         symbol, date_str, fused, sentiment, narrative,
         regime_info=regime_info, scenarios=scenarios, track_summary=track_summary,
+        rhythm=rhythm,
     )
     simple_payload = simple_mod.build_simple_payload(fused, symbol, date_str)
 
@@ -149,7 +192,7 @@ def predict_once(
     record = {
         "schema_version": track_mod.SCHEMA_VERSION,
         "ts": datetime.now().isoformat(timespec="seconds"),
-        "symbol": symbol, "date": date_str,
+        "symbol": symbol, "date": date_str,  # v5 起 = 信息时点日(目标日的前一交易日)
         "direction": fused["direction"], "confidence": fused["confidence"],
         **{k: v for k, v in fused["probs"].items()},
         "s_ml": fused["s_ml"], "s_llm": fused["s_llm"], "s_final": fused["s_final"],
@@ -172,7 +215,7 @@ def predict_once(
             "symbol": symbol, "date": date_str, "report": report,
             "simple": simple_payload, "fused": fused, "sentiment": sentiment,
             "narrative": narrative, "regime_info": regime_info, "scenarios": scenarios,
-            "track_summary": track_summary, "record": record,
+            "track_summary": track_summary, "rhythm": rhythm, "record": record,
             "predictor_name": predictor.name}
 
 

@@ -38,10 +38,14 @@ def test_quantile_follows_probability_weighting():
 
 
 def test_no_lookahead_last_row():
-    """硬断言: 最后一行收益 = 本次预测的标签, 篡改最后一行 close 输出必须一字不变."""
+    """硬断言: 条件幅度统一剔除最后一行收益, 篡改最后一行 close 输出必须一字不变.
+
+    (埋点 v5 语义: 最后一行 = 信息时点日 D, 预测目标 = D 的下一交易日;
+    剔除最后一行兼顾盘中运行的未收盘行与历史口径一致性。)
+    """
     base = sc.scenario_quantiles(PROBS, _kline(), S.label_threshold)
     k2 = _kline()
-    k2.loc[k2.index[-1], "close"] *= 1.5  # 篡改最后一日收盘(标签本身)
+    k2.loc[k2.index[-1], "close"] *= 1.5  # 篡改最后一日收盘
     tampered = sc.scenario_quantiles(PROBS, k2, S.label_threshold)
     assert base == tampered
 

@@ -20,12 +20,25 @@ def _fresh_fundflow() -> pd.DataFrame:
     return pd.DataFrame({"date": dates, "main_net_pct": [0.0] * 5})
 
 
+def _fresh_kline30m() -> pd.DataFrame:
+    """Phase 8.1 分钟缓存(8 根 bar, bar 起点口径)."""
+    today = cache.latest_expected_trade_date()
+    starts = ["09:30", "10:00", "10:30", "11:00", "13:00", "13:30", "14:00", "14:30"]
+    dt = pd.to_datetime([f"{today} {t}:00" for t in starts])
+    return pd.DataFrame({
+        "date": dt.normalize(), "dt": dt, "slot": list(range(1, 9)),
+        "open": [10.0] * 8, "close": [10.0] * 8, "high": [10.0] * 8,
+        "low": [10.0] * 8, "volume": [1.0] * 8,
+    })
+
+
 def test_all_ok():
     k, ff = _fresh_kline(), _fresh_fundflow()
-    store = {"kline_600519": k, "index_000001": k, "fundflow_600519": ff}
+    store = {"kline_600519": k, "index_000001": k, "fundflow_600519": ff,
+             "kline30m_600519": _fresh_kline30m()}
     report, expected = collector.source_health("600519", loader=store.get)
-    assert [e["status"] for e in report] == ["ok", "ok", "ok"]
-    assert all(e["rows"] == 5 for e in report)
+    assert [e["status"] for e in report] == ["ok", "ok", "ok", "ok"]
+    assert [e["rows"] for e in report] == [5, 5, 5, 8]
     assert all(e["latest_date"] >= expected for e in report)
 
 

@@ -15,6 +15,7 @@ from rich.table import Table
 
 from stock_forecast.data import akshare_client as akc
 from stock_forecast.data import cache
+from stock_forecast.data import intraday_client
 
 console = Console()
 
@@ -25,7 +26,15 @@ EXPECTED_COLUMNS = {
     "kline": ["date", "open", "close", "high", "low", "volume"],
     "index": ["date", "open", "close", "high", "low", "volume"],
     "fund_flow": ["date", "main_net_pct"],
+    # Phase 8.1 日内线: 30 分钟 K 线(bar 起点口径)
+    "kline30m": ["date", "dt", "slot", "open", "close", "high", "low", "volume"],
 }
+
+
+def _report_backups() -> None:
+    """披露备源降级(数据层 akshare_client 只记录不打印, 终端 IO 收敛在采集层)."""
+    for note in akc.take_backup_hits():
+        console.print(f"[yellow]{note}[/yellow]")
 
 
 def fetch_kline(symbol: str, refresh: bool = False) -> pd.DataFrame:
@@ -33,6 +42,7 @@ def fetch_kline(symbol: str, refresh: bool = False) -> pd.DataFrame:
     if not refresh and cache.is_fresh(key):
         return cache.load(key)  # type: ignore[return-value]
     df = akc.get_kline(symbol)
+    _report_backups()
     cache.save(key, df)
     return df
 
@@ -44,6 +54,36 @@ def fetch_index(refresh: bool = False) -> pd.DataFrame:
     # 取 2 年历史: 市场状态识别(Phase 3)需 MA60 + 250 日波动率分位暖机;
     # 旧 365 天缓存仍可用(分位样本不足时自动不触发高波动覆盖), 下次过期自愈
     df = akc.get_index_kline(INDEX_SYMBOL, days=730)
+    _report_backups()
+    cache.save(key, df)
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Phase 8.2 日内线长历史缓存: 路径数据集 A 组(日频上下文)需覆盖分钟历史全程
+# (baostock 2020 起 ~6.8 年), 而日频线缓存仅 365/730 天窗。独立缓存键
+# (klineL_/indexL_), 日频线行为零改动。
+# ---------------------------------------------------------------------------
+
+LONG_KLINE_DAYS = 2555  # ~7 年, 覆盖分钟历史起点并留指标暖机余量
+
+
+def fetch_kline_long(symbol: str, refresh: bool = False) -> pd.DataFrame:
+    key = f"klineL_{symbol}"
+    if not refresh and cache.is_fresh(key):
+        return cache.load(key)  # type: ignore[return-value]
+    df = akc.get_kline(symbol, days=LONG_KLINE_DAYS)
+    _report_backups()  # 备源个股深度上限 ~800 行 < 2555 天窗口, 截断在此披露
+    cache.save(key, df)
+    return df
+
+
+def fetch_index_long(refresh: bool = False) -> pd.DataFrame:
+    key = f"indexL_{INDEX_SYMBOL}"
+    if not refresh and cache.is_fresh(key):
+        return cache.load(key)  # type: ignore[return-value]
+    df = akc.get_index_kline(INDEX_SYMBOL, days=LONG_KLINE_DAYS)
+    _report_backups()
     cache.save(key, df)
     return df
 
@@ -254,8 +294,71 @@ def fetch_macro(refresh: bool = False) -> pd.DataFrame | None:
     return df
 
 
+# ---------------------------------------------------------------------------
+# Phase 8.1 日内线数据源(30 分钟 K 线): 主源 baostock, 备源新浪(均收敛在
+# intraday_client)。可选源: 任何失败降级旧缓存/None, 不阻塞日频主链路。
+# 缓存键 kline30m_{symbol} / index30m_{INDEX_SYMBOL}, 复用 cache.is_fresh
+# (帧内 date 列 = 交易日, 语义与日频一致)。
+# ---------------------------------------------------------------------------
+
+
+def fetch_intraday(symbol: str, refresh: bool = False) -> pd.DataFrame | None:
+    """个股 30 分钟 K 线(前复权, dt=bar 起点, volume=手), 增量追加.
+
+    无缓存时全量拉取(baostock 自 2020-01 起); 有缓存时从最新交易日(含当日,
+    当日可能不完整)续拉, 按 dt 去重。refresh=True 强制全量重拉。
+    拉取失败降级为旧缓存(无缓存则 None)。
+    """
+    key = f"kline30m_{symbol}"
+    cached = cache.load(key)
+    if not refresh and cached is not None and cache.is_fresh(key):
+        return cached
+    start = intraday_client.BS_HISTORY_FLOOR
+    if not refresh and cached is not None and len(cached) > 0:
+        start = pd.to_datetime(cached["date"]).max().strftime("%Y-%m-%d")
+    try:
+        new = intraday_client.get_kline_30m(symbol, start_date=start)
+    except intraday_client.IntradayError as e:
+        console.print(f"[yellow]30分钟K线获取失败({symbol}): {e}[/yellow]")
+        return cached
+    except Exception as e:  # noqa: BLE001 - 可选源任何异常都不阻塞主链路
+        console.print(f"[yellow]30分钟K线获取异常({symbol}, 降级): {type(e).__name__}: {e}[/yellow]")
+        return cached
+    if new is None or new.empty:
+        return cached
+    merged = new if cached is None else pd.concat([cached, new], ignore_index=True)
+    merged = (merged.drop_duplicates(subset=["dt"], keep="last")
+              .sort_values("dt").reset_index(drop=True))
+    cache.save(key, merged)
+    return merged
+
+
+def fetch_index_intraday(refresh: bool = False) -> pd.DataFrame | None:
+    """指数 30 分钟 K 线(唯一源新浪, ~12 个月固定窗口, 整窗重拉覆盖).
+
+    "指数昨日路径形态"特征组默认关(回测早期 fold 无覆盖), 该缓存供近端使用。
+    """
+    key = f"index30m_{INDEX_SYMBOL}"
+    if not refresh and cache.is_fresh(key):
+        cached = cache.load(key)
+        if cached is not None:
+            return cached
+    try:
+        df = intraday_client.get_index_kline_30m(INDEX_SYMBOL)
+    except intraday_client.IntradayError as e:
+        console.print(f"[yellow]指数30分钟K线获取失败: {e}[/yellow]")
+        return cache.load(key)
+    except Exception as e:  # noqa: BLE001 - 可选源任何异常都不阻塞主链路
+        console.print(f"[yellow]指数30分钟K线获取异常(降级): {type(e).__name__}: {e}[/yellow]")
+        return cache.load(key)
+    if df is None or df.empty:
+        return cache.load(key)
+    cache.save(key, df)
+    return df
+
+
 def fetch_all(symbol: str, refresh: bool = False) -> dict[str, pd.DataFrame | None]:
-    """拉取个股全部数据(核心 3 源 + Phase 2 扩展 8 源). 失败的数据源置 None."""
+    """拉取个股全部数据(核心 3 源 + Phase 2 扩展 8 源 + Phase 8 分钟 2 源). 失败的数据源置 None."""
     out: dict[str, pd.DataFrame | None] = {}
     for name, fn in (
         ("kline", lambda: fetch_kline(symbol, refresh)),
@@ -269,6 +372,8 @@ def fetch_all(symbol: str, refresh: bool = False) -> dict[str, pd.DataFrame | No
         ("unlock", lambda: fetch_unlock(symbol, refresh)),
         ("global", lambda: fetch_global(refresh)),
         ("macro", lambda: fetch_macro(refresh)),
+        ("kline30m", lambda: fetch_intraday(symbol, refresh)),
+        ("index30m", lambda: fetch_index_intraday(refresh)),
     ):
         try:
             out[name] = fn()
@@ -293,6 +398,7 @@ def source_health(symbol: str, loader=cache.load) -> tuple[list[dict], date]:
         "kline": f"kline_{symbol}",
         "index": f"index_{INDEX_SYMBOL}",
         "fund_flow": f"fundflow_{symbol}",
+        "kline30m": f"kline30m_{symbol}",
     }
     report = []
     for name, key in keys.items():
@@ -334,7 +440,7 @@ def run_health_check(symbol: str) -> int:
         st = e["status"]
         if st == "ok":
             st_txt = "[green]ok[/green]"
-        elif e["source"] == "fund_flow" and st == "missing":
+        elif e["source"] in ("fund_flow", "kline30m") and st == "missing":
             st_txt = "[yellow]missing(可选源)[/yellow]"
         else:
             st_txt = f"[red]{st}[/red]"

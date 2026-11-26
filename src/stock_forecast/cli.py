@@ -22,22 +22,39 @@ def _build_parser() -> argparse.ArgumentParser:
     p_feat = sub.add_parser("features", help="构建特征矩阵与标签")
     p_feat.add_argument("symbol", help="A股代码")
 
+    # path-features: 日内路径长表数据集 (Phase 8.2)
+    p_pfeat = sub.add_parser("path-features", help="构建日内路径数据集与分 slot 标签分布")
+    p_pfeat.add_argument("symbol", help="A股代码")
+
     # backtest: walk-forward 回测
     p_bt = sub.add_parser("backtest", help="walk-forward 回测")
     p_bt.add_argument("symbol", nargs="?", default=None, help="可选: 单票视图")
     p_bt.add_argument("--pool", action="store_true", help="对默认票池整体回测")
+
+    # path-backtest: 日内路径模型回测 (Phase 8.3)
+    p_pbt = sub.add_parser("path-backtest", help="日内路径模型 walk-forward 回测+落盘")
+    p_pbt.add_argument("symbol", nargs="?", default=None, help="可选: 单票视图")
+    p_pbt.add_argument("--pool", action="store_true", help="对默认票池整体回测(默认行为)")
+    p_pbt.add_argument("--heads8", action="store_true",
+                       help="对照组: 8头独立模型(每 slot 一个, 训练时间 ×8)")
+    p_pbt.add_argument("--target", choices=("direction", "vol"), default="direction",
+                       help="direction=方向三分类(8.3 已判 No-Go); vol=波动幅度带三分类(转向方案 a, 只验证不落盘)")
+    p_pbt.add_argument("--force", action="store_true", help="未过采纳闸门也强制落盘")
 
     # news: LLM 舆情线独立调试
     p_news = sub.add_parser("news", help="采集新闻并输出 LLM 情感打分")
     p_news.add_argument("symbol", help="A股代码")
 
     # predict: 端到端预测
-    p_pred = sub.add_parser("predict", help="预测当日走势 (端到端)")
+    p_pred = sub.add_parser("predict", help="预测下一交易日走势 (端到端)")
     p_pred.add_argument("symbol", help="A股代码")
     p_pred.add_argument("--no-llm", action="store_true", help="跳过 LLM 舆情线")
     p_pred.add_argument("--json", action="store_true", help="输出 JSON 而非终端报告")
     p_pred.add_argument("--mode", choices=("simple", "pro"), default="pro",
                         help="simple=新手模式(方向+置信度+白话提示, 零术语); pro=全量报告(默认)")
+    p_pred.add_argument("--notify", action="store_true",
+                        help="把预测卡片推送到飞书机器人(需 .env 配置 FEISHU_WEBHOOK_URL; "
+                             "未配置或推送失败只提示, 不影响退出码)")
 
     # regime: 市场状态识别 (L4, Phase 3)
     p_regime = sub.add_parser("regime", help="识别当前市场状态(牛/熊/震荡, 规则引擎)")
@@ -94,10 +111,18 @@ def main(argv: list[str] | None = None) -> int:
         from stock_forecast.features.build import cmd_features
 
         return cmd_features(args)
+    if args.command == "path-features":
+        from stock_forecast.features.path_build import cmd_path_features
+
+        return cmd_path_features(args)
     if args.command == "backtest":
         from stock_forecast.model.backtest import cmd_backtest
 
         return cmd_backtest(args)
+    if args.command == "path-backtest":
+        from stock_forecast.model.path_backtest import cmd_path_backtest
+
+        return cmd_path_backtest(args)
     if args.command == "news":
         from stock_forecast.llm.sentiment import cmd_news
 
@@ -134,6 +159,17 @@ def main(argv: list[str] | None = None) -> int:
     return 1
 
 
+def _notify_feishu(result: dict, symbol: str, console) -> None:
+    """飞书推送(--notify): 与终端渲染消费同一份 result, 只提示不抛异常不改退出码."""
+    from stock_forecast.output import feishu
+
+    msg = feishu.push_prediction(result, symbol=symbol)
+    if msg:
+        console.print(f"[yellow]{msg}[/yellow]")
+    else:
+        console.print("[dim]已推送预测卡片到飞书机器人[/dim]")
+
+
 def run_predict(args: argparse.Namespace) -> int:
     """predict 渲染层: 编排全部委托 pipeline.predict_once(CLI 与 Web 共用, Phase 6)."""
     import json
@@ -148,6 +184,11 @@ def run_predict(args: argparse.Namespace) -> int:
 
     for note in result.get("notices", []):
         console.print(f"[yellow]{note}[/yellow]")
+
+    # 推送在分支之前: 失败/合规拦截/新手模式三种路径同样能收到卡片(各自的中性版本)
+    if getattr(args, "notify", False):
+        _notify_feishu(result, args.symbol, console)
+
     if not result["ok"]:
         console.print(f"[red]{result['error']}[/red]")
         return 1
@@ -177,6 +218,7 @@ def run_predict(args: argparse.Namespace) -> int:
             regime_info=result["regime_info"],
             scenarios=result["scenarios"],
             track_summary=result["track_summary"],
+            rhythm=result.get("rhythm"),
         )
     return 0
 

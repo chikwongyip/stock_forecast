@@ -34,6 +34,35 @@ FORBIDDEN_WORDS: tuple[str, ...] = (
 
 _VALID_DIRECTIONS = (DIRECTION_UP, DIRECTION_FLAT, DIRECTION_DOWN)
 
+# 指令性词汇的中性化替换(2026-11 修复): LLM 摘要**转述新闻**中的"买入/卖出评级"
+# 等券商评级用语会机械触发黑名单, 导致整份报告被阻断(600183 实测连拦 3 次,
+# 见 experiments.md)。新闻转述 ≠ 指令性建议, 故在源头(sentiment)做中性化替换;
+# validate 阻断机制保留为核心模板文本的最后保险丝。替换词自身不得命中黑名单
+# (单测断言), 无映射的黑名单词打码为全角＊。
+_SANITIZE_MAP = {
+    "买入": "看好", "卖出": "看淡",
+    "建仓": "布局", "清仓": "全部退出",
+    "加仓": "增配", "减仓": "减配",
+    "满仓": "满配", "空仓": "零配", "重仓": "重配",
+    "抄底": "低位布局", "逃顶": "高位离场",
+    "追涨": "追高", "杀跌": "杀低",
+    "推荐买": "推荐关注", "推荐卖": "建议回避",
+    "建议买": "建议关注", "建议卖": "建议回避",
+}
+
+
+def sanitize_text(text: str) -> str:
+    """LLM 自由文本中指令性买卖词的中性化(幂等; 语义保真: 买入评级→看好评级)."""
+    if not text:
+        return text
+    s = str(text)
+    for bad, good in _SANITIZE_MAP.items():
+        s = s.replace(bad, good)
+    for bad in FORBIDDEN_WORDS:
+        if bad in s:
+            s = s.replace(bad, "＊" * len(bad))
+    return s
+
 
 def validate(fused: dict, narrative: str = "", extra_texts: list[str] | None = None) -> list[str]:
     """对融合输出做合规校验, 返回违规说明列表(空列表 = 通过).
